@@ -688,13 +688,27 @@ impl AppState {
         self.settings.server.context_path()
     }
 
-    /// Builds an expression resolver for the given user.
+    /// Builds an expression resolver for the given user, with the host name of the request being served
+    /// as `serverName`.
     pub fn resolver(&self, user: Option<&AuthenticatedUser>) -> SpelResolver {
+        SpelResolver::new(self.context_builder(user).build())
+    }
+
+    /// The resolver of the access control of an app: the user, `serverName` and the app as `proxySpec`
+    /// (`AccessControlEvaluationService`: `.addServerName().extend(spec)`).
+    fn access_resolver(&self, user: Option<&AuthenticatedUser>, spec: &ProxySpec) -> SpelResolver {
+        SpelResolver::new(self.context_builder(user).spec(spec.clone()).build())
+    }
+
+    fn context_builder(&self, user: Option<&AuthenticatedUser>) -> ExpressionContextBuilder {
         let mut builder = ExpressionContextBuilder::new().process_environment();
         if let Some(user) = user {
             builder = builder.user(user.to_user_context());
         }
-        SpelResolver::new(builder.build())
+        if let Some(server_name) = current_server_name() {
+            builder = builder.server_name(server_name);
+        }
+        builder
     }
 
     /// The Grafana this server proxies to (`proxy.monitoring.grafana-url`), without a trailing slash.
@@ -716,7 +730,10 @@ impl AppState {
 
         if access.has_strict_expression_access() {
             let expression = access.strict_expression.clone().unwrap_or_default();
-            match self.resolver(user).boolean_expression(&expression) {
+            match self
+                .access_resolver(user, spec)
+                .boolean_expression(&expression)
+            {
                 Ok(true) => {}
                 Ok(false) => return false,
                 Err(error) => {
@@ -748,7 +765,10 @@ impl AppState {
 
         if access.has_expression_access() {
             let expression = access.expression.clone().unwrap_or_default();
-            return match self.resolver(user).boolean_expression(&expression) {
+            return match self
+                .access_resolver(user, spec)
+                .boolean_expression(&expression)
+            {
                 Ok(value) => value,
                 Err(error) => {
                     tracing::warn!(
@@ -932,7 +952,10 @@ impl AppState {
 
         if access.has_strict_expression_access() {
             let expression = access.strict_expression.clone().unwrap_or_default();
-            match self.resolver(user).boolean_expression(&expression) {
+            match self
+                .access_resolver(user, spec)
+                .boolean_expression(&expression)
+            {
                 Ok(true) => {}
                 Ok(false) => return false,
                 Err(error) => {
@@ -964,7 +987,10 @@ impl AppState {
 
         if access.has_expression_access() {
             let expression = access.expression.clone().unwrap_or_default();
-            return match self.resolver(user).boolean_expression(&expression) {
+            return match self
+                .access_resolver(user, spec)
+                .boolean_expression(&expression)
+            {
                 Ok(value) => value,
                 Err(error) => {
                     tracing::warn!("cannot evaluate access-expression of {}: {error}", spec.id);
@@ -1054,6 +1080,22 @@ impl AppState {
             })
             .collect()
     }
+}
+
+tokio::task_local! {
+    /// The host name of the request being served (`getServerName()`), for `serverName` in expressions;
+    /// Java reads it from the request of the current thread (`RequestContextHolder`).
+    static SERVER_NAME: String;
+}
+
+/// Runs a future with the host name of the request available to the expressions it evaluates.
+pub async fn with_server_name<F: std::future::Future>(server_name: String, future: F) -> F::Output {
+    SERVER_NAME.scope(server_name, future).await
+}
+
+/// The host name of the request being served, when there is one.
+fn current_server_name() -> Option<String> {
+    SERVER_NAME.try_with(Clone::clone).ok()
 }
 
 /// Reads a `file://` URL and returns it as a data URI.

@@ -512,9 +512,30 @@ async fn authorize(
         }
     }
 
-    let mut response = next.run(request).await;
+    let server_name = server_name(request.headers());
+    let mut response = super::state::with_server_name(server_name, next.run(request)).await;
     add_headers(&state, &path, &mut response);
     response
+}
+
+/// The host name of a request without the port (`getServerName()`), from `X-Forwarded-Host` as the
+/// other absolute URLs of this server, else from `Host`.
+fn server_name(headers: &HeaderMap) -> String {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.split(',').next().unwrap_or(value).trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let host = header("x-forwarded-host")
+        .or_else(|| header("host"))
+        .unwrap_or_else(|| "localhost".to_string());
+    match host.strip_prefix('[') {
+        // an IPv6 address: `[::1]:8080`
+        Some(rest) => format!("[{}]", rest.split(']').next().unwrap_or(rest)),
+        None => host.split(':').next().unwrap_or(&host).to_string(),
+    }
 }
 
 /// Adds the security and cache headers to an answer of the server itself.

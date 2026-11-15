@@ -183,7 +183,7 @@ const CORPUS: &[(&str, &str)] = &[
     ("#{'value: ' + 42}", "value: 42"),
     ("#{true}", "true"),
     ("#{!true}", "false"),
-    ("#{null}", "null"),
+    ("#{null}", ""),
     ("#{'it''s'}", "it's"),
     ("#{\"double\"}", "double"),
     // --- plain text and mixed templates ---
@@ -212,7 +212,7 @@ const CORPUS: &[(&str, &str)] = &[
         "#{proxy.getRuntimeValue('SHINYPROXY_USERGROUPS')}",
         "SCIENTISTS,MATHEMATICIANS",
     ),
-    ("#{proxy.getRuntimeValue('MISSING')}", "null"),
+    ("#{proxy.getRuntimeValue('MISSING')}", ""),
     (
         "#{proxy.getRuntimeValueOrDefault('MISSING', 'fallback')}",
         "fallback",
@@ -231,7 +231,7 @@ const CORPUS: &[(&str, &str)] = &[
         "true",
     ),
     ("#{oidcUser.claims['dept']}", "research"),
-    ("#{oidcUser.attributes['missing']}", "null"),
+    ("#{oidcUser.attributes['missing']}", ""),
     ("#{oidcUser?.attributes?.dept}", "research"),
     (
         "#{ldapUser.attributes['memberOf'][0]}",
@@ -332,7 +332,7 @@ const CORPUS: &[(&str, &str)] = &[
         "#{T(java.lang.System).getenv('SP_DATA_DIR')}/#{userId}",
         "/data/jack",
     ),
-    ("#{T(java.lang.System).getenv('NOT_SET')}", "null"),
+    ("#{T(java.lang.System).getenv('NOT_SET')}", ""),
     ("#{T(java.lang.String).valueOf(42)}", "42"),
     (
         "#{T(java.lang.String).join('-', groups)}",
@@ -357,6 +357,9 @@ const CORPUS: &[(&str, &str)] = &[
         "nvidia",
     ),
     ("Welcome #{userId}!", "Welcome jack!"),
+    ("g=#{groups}", "g=SCIENTISTS,MATHEMATICIANS"),
+    ("#{groups}", "[SCIENTISTS, MATHEMATICIANS]"),
+    ("x-#{null}-y", "x--y"),
     (
         "#{oidcUser.attributes['dept'].toLowerCase()}-namespace",
         "research-namespace",
@@ -498,19 +501,16 @@ fn documented_supersets_of_java_spel() {
 }
 
 #[test]
-fn null_values_stringify_like_java() {
+fn null_values_stringify_like_shinyproxy() {
     let context = context();
-    // Java renders a null result of a template as the string "null"
+    // `SpecExpressionResolver.evaluateToString` turns a null result into ""
     assert_eq!(
         spel::evaluate_template("#{oidcUser.attributes['missing']}", &context).unwrap(),
-        "null"
-    );
-    // ... and an empty string when the expression is the whole value and converted explicitly
-    assert_eq!(
-        spel::evaluate_template_to_value("#{oidcUser.attributes['missing']}", &context)
-            .unwrap()
-            .as_string("")
-            .unwrap(),
         ""
+    );
+    // ... and a null part of a text adds nothing (`CompositeStringExpression`)
+    assert_eq!(
+        spel::evaluate_template("dept-#{oidcUser.attributes['missing']}", &context).unwrap(),
+        "dept-"
     );
 }

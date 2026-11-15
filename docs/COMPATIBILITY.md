@@ -67,12 +67,21 @@ tools/spel-crossvalidate/run.sh   # downloads spring-expression, evaluates the c
 
 The corpus (`crates/spel/tests/corpus.rs`, 116 expressions taken from the ShinyProxy documentation and
 configuration examples) produces **identical results in both implementations**, except for two
-constructs where this implementation is deliberately more permissive:
+construct where this implementation is deliberately more permissive:
 
 | Construct | Spring | Here |
 | --- | --- | --- |
-| `map.key` (dot access on a `Map`) | fails (`MapAccessor` is not registered by default), `map['key']` is required | works, `map['key']` also works |
 | `array.size()` (result of `String.split`) | fails (arrays have `length`) | works, `length` also works |
+
+`map.key` (dot access on a map) works in both: ShinyProxy registers Spring's `MapAccessor`
+(`SpecExpressionResolver`). The cross validation evaluates the corpus as ShinyProxy turns an expression
+into text (`evaluateToString`): a value that is a single expression uses `toString()` and becomes `""`
+when it is `null` (`#{groups}` is `[A, B]`); in text with expressions (`CompositeStringExpression`) a
+`null` part adds nothing and a list is joined with commas (`g=#{groups}` is `g=A,B`).
+
+The context matches `SpecExpressionContext`: the fields of a container see `containerSpec` (`context.copy`
+per container), and access expressions (`access-expression`, `access-strict-expression`, the access
+control of value sets) see `serverName`, the host name of the request, and the app as `proxySpec`.
 
 Supported: literals, arithmetic and string concatenation, property navigation with safe navigation,
 indexing, method calls on strings/lists/maps/context objects, the `SpecExpressionContext` helpers

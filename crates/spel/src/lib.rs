@@ -100,17 +100,40 @@ pub fn evaluate_template(template: &str, context: &Context) -> Result<String, Sp
         return Ok(template.to_string());
     }
     let parts = template::split(template)?;
+    // a single expression is converted with `toString()`, and `null` becomes "" (`evaluateToString`)
+    if let [template::Part::Expression(expression)] = parts.as_slice() {
+        let value = evaluate_part(expression, template, context)?;
+        return Ok(match value {
+            Value::Null => String::new(),
+            value => value.to_display_string(),
+        });
+    }
+    // text with expressions is a `CompositeStringExpression`: each part is converted to a `String` by
+    // the conversion service, which joins a list with commas, and a `null` part adds nothing
     let mut result = String::with_capacity(template.len());
     for part in parts {
         match part {
             template::Part::Text(text) => result.push_str(&text),
             template::Part::Expression(expression) => {
                 let value = evaluate_part(&expression, template, context)?;
-                result.push_str(&value.to_display_string());
+                result.push_str(&converted_to_string(&value));
             }
         }
     }
     Ok(result)
+}
+
+/// A value as Spring's conversion service turns it into a `String`.
+fn converted_to_string(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::List(items) => items
+            .iter()
+            .map(converted_to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        value => value.to_display_string(),
+    }
 }
 
 /// Evaluates a template into a value.

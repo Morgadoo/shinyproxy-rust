@@ -447,6 +447,16 @@ impl SpecResolver for SpelResolver {
     fn boolean(&self, raw: &str) -> Result<bool, ResolveError> {
         spel::evaluate_to_boolean(raw, &self.context).map_err(to_resolve_error)
     }
+
+    fn for_container(&self, container: &ContainerSpec) -> Option<Box<dyn SpecResolver>> {
+        let context = self.context.clone().with_object(
+            "containerSpec",
+            Arc::new(ContainerSpecView {
+                container_spec: container.clone(),
+            }),
+        );
+        Some(Box::new(SpelResolver::new(context)))
+    }
 }
 
 fn to_resolve_error(error: SpelError) -> ResolveError {
@@ -544,6 +554,43 @@ mod tests {
                 .unwrap(),
             "SCIENTISTS"
         );
+    }
+
+    #[test]
+    fn container_fields_see_their_container_spec() {
+        let mut spec = ProxySpec::new("01_hello");
+        let container = |memory: &str| ContainerSpec {
+            image: SpelString::raw("app-#{containerSpec.index}".into()),
+            memory_limit: SpelString::raw(memory.into()),
+            env: SpelStringMap::raw(BTreeMap::from([(
+                "MEMORY".to_string(),
+                "#{containerSpec.memoryLimit}".to_string(),
+            )])),
+            ..Default::default()
+        };
+        spec.container_specs = vec![container("2g"), container("4g")];
+        spec.set_container_index();
+
+        let resolver = resolver();
+        let spec = spec.first_resolve(&resolver).expect("first resolve");
+        let spec = spec.final_resolve(&resolver).expect("final resolve");
+
+        for (index, memory) in [(0, "2g"), (1, "4g")] {
+            let container = &spec.container_specs[index];
+            assert_eq!(
+                container.image.as_str(),
+                Some(format!("app-{index}").as_str())
+            );
+            assert_eq!(
+                container
+                    .env
+                    .value()
+                    .unwrap()
+                    .get("MEMORY")
+                    .map(String::as_str),
+                Some(memory)
+            );
+        }
     }
 
     #[test]

@@ -501,7 +501,9 @@ impl ProxySpec {
     pub fn first_resolve(&self, resolver: &dyn SpecResolver) -> Result<Self, ResolveError> {
         let mut container_specs = Vec::with_capacity(self.container_specs.len());
         for container in &self.container_specs {
-            container_specs.push(container.first_resolve(resolver)?);
+            let container_resolver = resolver.for_container(container);
+            container_specs
+                .push(container.first_resolve(container_resolver.as_deref().unwrap_or(resolver))?);
         }
         Ok(ProxySpec {
             heartbeat_timeout: self.heartbeat_timeout.resolve(resolver)?,
@@ -521,7 +523,9 @@ impl ProxySpec {
     pub fn final_resolve(&self, resolver: &dyn SpecResolver) -> Result<Self, ResolveError> {
         let mut container_specs = Vec::with_capacity(self.container_specs.len());
         for container in &self.container_specs {
-            container_specs.push(container.final_resolve(resolver)?);
+            let container_resolver = resolver.for_container(container);
+            container_specs
+                .push(container.final_resolve(container_resolver.as_deref().unwrap_or(resolver))?);
         }
         Ok(ProxySpec {
             http_headers: self.http_headers.resolve(resolver)?,

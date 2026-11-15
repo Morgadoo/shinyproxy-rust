@@ -2,6 +2,7 @@ import org.springframework.expression.EvaluationContext;
 import org.springframework.expression.Expression;
 import org.springframework.expression.ExpressionParser;
 import org.springframework.expression.ParserContext;
+import org.springframework.expression.common.CompositeStringExpression;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
 import org.springframework.expression.spel.support.StandardEvaluationContext;
 
@@ -171,8 +172,15 @@ public class SpelRef {
             String result;
             try {
                 Expression parsed = parser.parseExpression(expression, templateContext);
-                Object value = parsed.getValue(context);
-                result = String.valueOf(value);
+                if (parsed instanceof CompositeStringExpression) {
+                    // text with expressions: every part is converted to a String, null parts add nothing
+                    String value = parsed.getValue(context, String.class);
+                    result = value == null ? "" : value;
+                } else {
+                    // SpecExpressionResolver.evaluateToString: toString(), and "" for null
+                    Object value = parsed.getValue(context);
+                    result = value == null ? "" : value.toString();
+                }
             } catch (Throwable throwable) {
                 Throwable cause = throwable;
                 while (cause.getCause() != null) {

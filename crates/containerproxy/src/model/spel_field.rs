@@ -42,6 +42,15 @@ pub trait SpecResolver {
 
     /// Evaluates into a boolean.
     fn boolean(&self, raw: &str) -> Result<bool, ResolveError>;
+
+    /// The resolver for the fields of one container, with `containerSpec` in the context (`context.copy(c)`
+    /// in `ProxySpec.firstResolve`/`finalResolve`). `None` keeps using this resolver.
+    fn for_container(
+        &self,
+        _container: &crate::model::spec::ContainerSpec,
+    ) -> Option<Box<dyn SpecResolver>> {
+        None
+    }
 }
 
 /// Error while evaluating an expression of an app definition.

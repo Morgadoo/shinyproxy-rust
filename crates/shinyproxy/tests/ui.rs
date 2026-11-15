@@ -882,3 +882,63 @@ async fn browsers_get_the_error_page_and_api_clients_the_document() {
 
     instance.stop();
 }
+
+#[tokio::test]
+async fn access_expressions_see_the_server_name_and_the_app() {
+    let instance = TestInstance::start(
+        r##"
+proxy:
+  authentication: simple
+  users:
+    - name: jack
+      password: password
+  specs:
+    - id: internal
+      container-image: sp-testapp
+      access-expression: "#{serverName == 'internal.example.com'}"
+    - id: by_id
+      container-image: sp-testapp
+      access-expression: "#{proxySpec.id == 'by_id'}"
+    - id: nobody
+      container-image: sp-testapp
+      access-expression: "#{proxySpec.id == 'somebody'}"
+"##,
+    )
+    .await;
+    let client = instance.login("jack", "password").await;
+
+    let visible = |host: Option<&'static str>| {
+        let client = &client;
+        let instance = &instance;
+        async move {
+            let mut request = client.get(instance.url("/api/proxyspec"));
+            if let Some(host) = host {
+                // the host as the proxy in front saw it (`getServerName()` of the request)
+                request = request.header("x-forwarded-host", host);
+            }
+            let body: serde_json::Value = request
+                .send()
+                .await
+                .expect("request")
+                .json()
+                .await
+                .expect("json");
+            let mut ids: Vec<String> = body["data"]
+                .as_array()
+                .expect("specs")
+                .iter()
+                .map(|spec| spec["id"].as_str().unwrap_or_default().to_string())
+                .collect();
+            ids.sort();
+            ids
+        }
+    };
+
+    assert_eq!(visible(None).await, vec!["by_id"]);
+    assert_eq!(
+        visible(Some("internal.example.com:443")).await,
+        vec!["by_id", "internal"]
+    );
+
+    instance.stop();
+}
