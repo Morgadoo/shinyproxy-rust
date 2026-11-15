@@ -50,10 +50,16 @@ pub async fn start_authorization(
         return auth_error(&state);
     };
 
-    let redirect_uri = absolute_url(
+    let mut redirect_uri = absolute_url(
         &headers,
         &format!("{}{CALLBACK_PATH}", state.context_path()),
     );
+    // `https://{baseHost}{basePort}{basePath}/...` in Java: only the scheme changes
+    if state.settings.proxy.openid.enforce_https_redirect_uri() {
+        if let Some(rest) = redirect_uri.strip_prefix("http://") {
+            redirect_uri = format!("https://{rest}");
+        }
+    }
     let request = backend.authorization_request(&redirect_uri);
 
     let mut data = SessionData::load(&session).await;
@@ -251,8 +257,11 @@ pub async fn refresh_if_needed(
         return true;
     }
 
+    // without a refresh token there is nothing to refresh: Spring's `RefreshTokenOAuth2AuthorizedClientProvider`
+    // then leaves the client as it is and the session stays (providers such as Google, or Azure AD without
+    // `offline_access`, issue no refresh token); only a refused refresh ends the session
     let Some(refresh_token) = tokens.refresh_token.clone() else {
-        return state.settings.proxy.openid.ignore_session_expire();
+        return true;
     };
 
     match backend.refresh(&refresh_token).await {
@@ -294,8 +303,13 @@ pub async fn refresh_if_needed(
     }
 }
 
-/// `GET /refresh-openid` — the front-end calls this while an app is open, so that the session of a user
-/// who is watching an app does not expire (`refreshOpenidEnabled`).
-pub async fn refresh_openid() -> Response {
+/// `/refresh-openid` — the front-end posts to it while an app is open, so that the session of a user who
+/// is watching an app does not expire (`refreshOpenidEnabled`). `OpenIdReAuthorizeFilter` answers every
+/// method, and always with success: when the refresh failed the session is gone, which the page notices.
+/// Without OpenID Connect the path does not exist.
+pub async fn refresh_openid(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if openid_backend(&state).is_none() {
+        return super::router::error_response(&state, &headers, axum::http::StatusCode::NOT_FOUND);
+    }
     axum::Json(serde_json::json!({"status": "success"})).into_response()
 }

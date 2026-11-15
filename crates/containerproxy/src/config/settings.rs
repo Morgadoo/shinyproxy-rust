@@ -403,6 +403,14 @@ impl OpenIdSettings {
             .map(|value| value.0)
             .unwrap_or(false)
     }
+
+    /// Whether the redirect URI always uses `https` (`proxy.openid.enforce-https-redirect-uri`, default
+    /// false), for a TLS proxy in front that does not send `X-Forwarded-Proto`.
+    pub fn enforce_https_redirect_uri(&self) -> bool {
+        self.enforce_https_redirect_uri
+            .map(|value| value.0)
+            .unwrap_or(false)
+    }
 }
 
 /// `proxy.ldap` accepts a single provider or a list of providers.

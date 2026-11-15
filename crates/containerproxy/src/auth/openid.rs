@@ -76,10 +76,41 @@ pub struct OpenIdAuthenticationBackend {
     pub roles_claim: Option<String>,
     /// Where the user goes after logging out.
     pub logout_url: Option<String>,
+    /// How ShinyProxy authenticates at the token endpoint (`proxy.openid.client-authentication-method`).
+    pub client_authentication: ClientAuthentication,
     /// Whether PKCE is used.
     pub with_pkce: bool,
     /// Signature algorithm of the id token (`RS256` by default).
     pub signature_algorithm: String,
+}
+
+/// How the client authenticates at the token endpoint (Spring's `ClientAuthenticationMethod`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientAuthentication {
+    /// `client_secret_basic`: the id and the secret in a basic authentication header (the default when a
+    /// secret is configured).
+    SecretBasic,
+    /// `client_secret_post`: the id and the secret in the form.
+    SecretPost,
+    /// `none`: only the client id (the default without a secret); PKCE is then always used.
+    None,
+}
+
+impl ClientAuthentication {
+    /// Reads `proxy.openid.client-authentication-method`, with the defaults of `ClientRegistration`.
+    fn from_setting(value: Option<&str>, has_secret: bool) -> Result<Self, String> {
+        match value.map(str::trim).filter(|value| !value.is_empty()) {
+            None if has_secret => Ok(ClientAuthentication::SecretBasic),
+            None => Ok(ClientAuthentication::None),
+            Some("client_secret_basic") => Ok(ClientAuthentication::SecretBasic),
+            Some("client_secret_post") => Ok(ClientAuthentication::SecretPost),
+            Some("none") => Ok(ClientAuthentication::None),
+            Some(other) => Err(format!(
+                "OpenID authentication: client-authentication-method '{other}' is not supported \
+                 (supported: client_secret_basic, client_secret_post, none)"
+            )),
+        }
+    }
 }
 
 impl OpenIdAuthenticationBackend {
@@ -109,6 +140,15 @@ impl OpenIdAuthenticationBackend {
             }
         }
 
+        let client_secret = openid
+            .client_secret
+            .clone()
+            .filter(|secret| !secret.trim().is_empty());
+        let client_authentication = ClientAuthentication::from_setting(
+            openid.client_authentication_method.as_deref(),
+            client_secret.is_some(),
+        )?;
+
         Ok(OpenIdAuthenticationBackend {
             auth_url: required(&openid.auth_url, "proxy.openid.auth-url")?,
             token_url: required(&openid.token_url, "proxy.openid.token-url")?,
@@ -118,10 +158,8 @@ impl OpenIdAuthenticationBackend {
                 .clone()
                 .filter(|url| !url.trim().is_empty()),
             client_id: required(&openid.client_id, "proxy.openid.client-id")?,
-            client_secret: openid
-                .client_secret
-                .clone()
-                .filter(|secret| !secret.trim().is_empty()),
+            client_secret,
+            client_authentication,
             scopes,
             username_attribute: openid
                 .username_attribute
@@ -136,7 +174,9 @@ impl OpenIdAuthenticationBackend {
                 .logout_url
                 .clone()
                 .filter(|url| !url.trim().is_empty()),
-            with_pkce: openid.with_pkce.map(|value| value.0).unwrap_or(false),
+            // Spring always uses PKCE for a public client (`DefaultOAuth2AuthorizationRequestResolver`)
+            with_pkce: openid.with_pkce.map(|value| value.0).unwrap_or(false)
+                || client_authentication == ClientAuthentication::None,
             signature_algorithm: openid
                 .jwks_signature_algorithm
                 .clone()
@@ -180,6 +220,30 @@ impl OpenIdAuthenticationBackend {
         }
     }
 
+    /// A request to the token endpoint, authenticated as `client-authentication-method` says (as
+    /// Spring's `DefaultOAuth2TokenRequestParametersConverter` and `DefaultOAuth2TokenRequestHeadersConverter`
+    /// do: the client id is only in the form when no basic authentication header carries it, and the id and
+    /// the secret are form-encoded before they go into that header, RFC 6749 section 2.3.1).
+    fn token_request(&self, mut form: Vec<(&'static str, String)>) -> reqwest::RequestBuilder {
+        let secret = self.client_secret.clone().unwrap_or_default();
+        let client = reqwest::Client::new();
+        match self.client_authentication {
+            ClientAuthentication::SecretBasic => client
+                .post(&self.token_url)
+                .basic_auth(form_encode(&self.client_id), Some(form_encode(&secret)))
+                .form(&form),
+            ClientAuthentication::SecretPost => {
+                form.push(("client_id", self.client_id.clone()));
+                form.push(("client_secret", secret));
+                client.post(&self.token_url).form(&form)
+            }
+            ClientAuthentication::None => {
+                form.push(("client_id", self.client_id.clone()));
+                client.post(&self.token_url).form(&form)
+            }
+        }
+    }
+
     /// Exchanges the authorization code for tokens.
     pub async fn exchange_code(
         &self,
@@ -191,20 +255,12 @@ impl OpenIdAuthenticationBackend {
             ("grant_type", "authorization_code".to_string()),
             ("code", code.to_string()),
             ("redirect_uri", redirect_uri.to_string()),
-            ("client_id", self.client_id.clone()),
         ];
         if let Some(verifier) = verifier {
             form.push(("code_verifier", verifier.to_string()));
         }
 
-        let client = reqwest::Client::new();
-        let mut request = client.post(&self.token_url).form(&form);
-        // the client secret is sent with basic authentication, as Spring's default does
-        if let Some(secret) = &self.client_secret {
-            request = request.basic_auth(&self.client_id, Some(secret));
-        }
-
-        let response = request.send().await.map_err(|error| {
+        let response = self.token_request(form).send().await.map_err(|error| {
             AuthError::Backend(format!("cannot reach the token endpoint: {error}"))
         })?;
         let status = response.status();
@@ -224,16 +280,9 @@ impl OpenIdAuthenticationBackend {
         let form: Vec<(&str, String)> = vec![
             ("grant_type", "refresh_token".to_string()),
             ("refresh_token", refresh_token.to_string()),
-            ("client_id", self.client_id.clone()),
         ];
 
-        let client = reqwest::Client::new();
-        let mut request = client.post(&self.token_url).form(&form);
-        if let Some(secret) = &self.client_secret {
-            request = request.basic_auth(&self.client_id, Some(secret));
-        }
-
-        let response = request.send().await.map_err(|error| {
+        let response = self.token_request(form).send().await.map_err(|error| {
             AuthError::Backend(format!("cannot reach the token endpoint: {error}"))
         })?;
         let status = response.status();
@@ -508,6 +557,21 @@ pub fn pkce_challenge(verifier: &str) -> String {
 }
 
 /// Percent-encodes a query parameter.
+/// Encodes a value as `URLEncoder.encode(value, UTF_8)` does: letters, digits and `.-*_` stay, a space
+/// becomes `+`, everything else is percent-encoded.
+fn form_encode(value: &str) -> String {
+    use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+    const KEPT: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'.')
+        .remove(b'-')
+        .remove(b'*')
+        .remove(b'_')
+        .remove(b' ');
+    utf8_percent_encode(value, KEPT)
+        .to_string()
+        .replace(' ', "+")
+}
+
 fn encode(value: &str) -> String {
     use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
     const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
@@ -520,6 +584,27 @@ fn encode(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn client_credentials_are_form_encoded_for_the_basic_header() {
+        assert_eq!(form_encode("client-1"), "client-1");
+        assert_eq!(form_encode("a b+c%d&e/f"), "a+b%2Bc%25d%26e%2Ff");
+        assert_eq!(form_encode("x.y_z*"), "x.y_z*");
+    }
+
+    #[test]
+    fn reads_the_client_authentication_method_with_spring_defaults() {
+        let read = ClientAuthentication::from_setting;
+        assert_eq!(read(None, true), Ok(ClientAuthentication::SecretBasic));
+        assert_eq!(read(None, false), Ok(ClientAuthentication::None));
+        assert_eq!(
+            read(Some("client_secret_post"), true),
+            Ok(ClientAuthentication::SecretPost)
+        );
+        assert_eq!(read(Some("none"), true), Ok(ClientAuthentication::None));
+        assert!(read(Some("private_key_jwt"), true).is_err());
+    }
+
     use super::*;
 
     fn settings(yaml: &str) -> Settings {

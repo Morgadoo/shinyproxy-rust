@@ -141,7 +141,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             &path(containerproxy::auth::openid::CALLBACK_PATH),
             get(super::oidc::callback),
         )
-        .route(&path("/refresh-openid"), get(super::oidc::refresh_openid))
+        .route(&path("/refresh-openid"), any(super::oidc::refresh_openid))
         .route(&path("/issue"), post(super::issue::report_issue))
         .route(&path("/v3/api-docs"), get(super::openapi::api_docs))
         .route(
@@ -428,6 +428,10 @@ async fn authorize(
         data.user = None;
         data.store(&session).await;
         let _ = session.flush().await;
+        // the refresh endpoint still answers success: the page sees that the user is logged out
+        if path == "/refresh-openid" {
+            return axum::Json(serde_json::json!({"status": "success"})).into_response();
+        }
         return found(&format!(
             "{}login?error=expired",
             state.context_path_with_slash()

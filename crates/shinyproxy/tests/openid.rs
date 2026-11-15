@@ -36,6 +36,9 @@ use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use common::TestInstance;
 
+/// A request to the token endpoint: the `Authorization` header and the form.
+type TokenRequest = (Option<String>, HashMap<String, String>);
+
 /// The state of the fake provider.
 #[derive(Clone)]
 struct Provider {
@@ -55,6 +58,10 @@ struct Provider {
     refreshes: Arc<std::sync::atomic::AtomicUsize>,
     /// Whether the refresh grant is refused (an expired session).
     refuse_refresh: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the tokens come with a refresh token (Google, Azure AD without `offline_access` send none).
+    issue_refresh_token: Arc<std::sync::atomic::AtomicBool>,
+    /// The requests to the token endpoint: the `Authorization` header and the form.
+    token_requests: Arc<std::sync::Mutex<Vec<TokenRequest>>>,
 }
 
 /// Starts the fake provider and returns its address.
@@ -95,6 +102,8 @@ async fn start_provider(
         access_token_lifetime: Arc::new(std::sync::atomic::AtomicI64::new(3600)),
         refreshes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         refuse_refresh: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        issue_refresh_token: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        token_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -124,7 +133,16 @@ async fn start_provider(
         .route(
             "/token",
             post(
-                |State(provider): State<Provider>, Form(form): Form<HashMap<String, String>>| async move {
+                |State(provider): State<Provider>,
+                 headers: axum::http::HeaderMap,
+                 Form(form): Form<HashMap<String, String>>| async move {
+                    provider.token_requests.lock().expect("lock").push((
+                        headers
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_string),
+                        form.clone(),
+                    ));
                     // the refresh grant answers with a new access token (or refuses)
                     if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
                         provider
@@ -187,18 +205,21 @@ async fn start_provider(
                     )
                     .expect("id token");
 
-                    (
-                        axum::http::StatusCode::OK,
-                        Json(serde_json::json!({
-                            "access_token": "the-access-token",
-                            "refresh_token": "the-refresh-token",
-                            "token_type": "Bearer",
-                            "expires_in": provider
-                                .access_token_lifetime
-                                .load(std::sync::atomic::Ordering::SeqCst),
-                            "id_token": id_token,
-                        })),
-                    )
+                    let mut tokens = serde_json::json!({
+                        "access_token": "the-access-token",
+                        "token_type": "Bearer",
+                        "expires_in": provider
+                            .access_token_lifetime
+                            .load(std::sync::atomic::Ordering::SeqCst),
+                        "id_token": id_token,
+                    });
+                    if provider
+                        .issue_refresh_token
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        tokens["refresh_token"] = serde_json::json!("the-refresh-token");
+                    }
+                    (axum::http::StatusCode::OK, Json(tokens))
                 },
             ),
         )
@@ -966,6 +987,131 @@ async fn the_session_survives_a_refused_refresh_when_configured() {
         response.status(),
         200,
         "proxy.openid.ignore-session-expire keeps the session alive"
+    );
+
+    instance.stop();
+    provider_task.abort();
+}
+
+const JACK: &str = r#"{"email": "jack@example.com", "sub": "jack", "groups": ["scientists"]}"#;
+
+#[tokio::test]
+async fn a_session_without_a_refresh_token_survives_the_expiry_of_the_access_token() {
+    let (address, provider, provider_task) =
+        start_provider(serde_json::from_str(JACK).unwrap(), serde_json::json!({})).await;
+    // expired at once (within the 40 seconds of clock skew), and nothing to refresh it with
+    provider
+        .access_token_lifetime
+        .store(20, std::sync::atomic::Ordering::SeqCst);
+    provider
+        .issue_refresh_token
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let instance = TestInstance::start(&config(&address, "")).await;
+    let client = login(&instance, &provider).await;
+
+    let response = client.get(instance.url("/")).send().await.expect("request");
+    assert_eq!(response.status(), 200, "the session stays, as with Spring");
+    assert_eq!(
+        provider.refreshes.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    instance.stop();
+    provider_task.abort();
+}
+
+#[tokio::test]
+async fn the_refresh_endpoint_answers_every_method_with_success() {
+    let (address, provider, provider_task) =
+        start_provider(serde_json::from_str(JACK).unwrap(), serde_json::json!({})).await;
+    provider
+        .access_token_lifetime
+        .store(20, std::sync::atomic::Ordering::SeqCst);
+
+    let instance = TestInstance::start(&config(&address, "")).await;
+    let client = login(&instance, &provider).await;
+
+    // the script of the app page posts to it; when the refresh fails the answer is still success (the
+    // session is gone, which the page notices on its next request)
+    provider
+        .refuse_refresh
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let response = client
+        .post(instance.url("/refresh-openid"))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.text().await.expect("body"),
+        r#"{"status":"success"}"#
+    );
+    let response = client.get(instance.url("/")).send().await.expect("request");
+    assert_eq!(response.status(), 302, "the user is logged out");
+
+    instance.stop();
+    provider_task.abort();
+}
+
+#[tokio::test]
+async fn the_client_authenticates_as_configured() {
+    use base64::Engine;
+
+    // default with a secret: client_secret_basic, the client id only in the header
+    let (address, provider, provider_task) =
+        start_provider(serde_json::from_str(JACK).unwrap(), serde_json::json!({})).await;
+    let instance = TestInstance::start(&config(&address, "")).await;
+    login(&instance, &provider).await;
+    let (authorization, form) = provider.token_requests.lock().unwrap()[0].clone();
+    let expected =
+        base64::engine::general_purpose::STANDARD.encode("shinyproxy-client:shinyproxy-secret");
+    assert_eq!(authorization, Some(format!("Basic {expected}")));
+    assert!(!form.contains_key("client_id"), "{form:?}");
+    assert!(!form.contains_key("client_secret"), "{form:?}");
+    instance.stop();
+    provider_task.abort();
+
+    // client_secret_post: both in the form, no header
+    let (address, provider, provider_task) =
+        start_provider(serde_json::from_str(JACK).unwrap(), serde_json::json!({})).await;
+    let instance = TestInstance::start(&config(
+        &address,
+        "    client-authentication-method: client_secret_post\n",
+    ))
+    .await;
+    login(&instance, &provider).await;
+    let (authorization, form) = provider.token_requests.lock().unwrap()[0].clone();
+    assert_eq!(authorization, None);
+    assert_eq!(
+        form.get("client_id").map(String::as_str),
+        Some("shinyproxy-client")
+    );
+    assert_eq!(
+        form.get("client_secret").map(String::as_str),
+        Some("shinyproxy-secret")
+    );
+    instance.stop();
+    provider_task.abort();
+}
+
+#[tokio::test]
+async fn the_redirect_uri_can_be_forced_to_https() {
+    let (address, provider, provider_task) =
+        start_provider(serde_json::from_str(JACK).unwrap(), serde_json::json!({})).await;
+    let instance =
+        TestInstance::start(&config(&address, "    enforce-https-redirect-uri: true\n")).await;
+
+    let client = instance.client();
+    follow_to_provider(&client, &instance).await;
+    let redirect_uri = provider.requests.lock().unwrap()[0]
+        .get("redirect_uri")
+        .cloned()
+        .expect("redirect uri");
+    assert!(
+        redirect_uri.starts_with("https://")
+            && redirect_uri.ends_with("/login/oauth2/code/shinyproxy"),
+        "{redirect_uri}"
     );
 
     instance.stop();
