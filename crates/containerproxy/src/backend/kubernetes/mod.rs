@@ -171,6 +171,11 @@ pub struct KubernetesBackend {
     registry: Arc<RuntimeValueRegistry>,
     /// Evaluates the access control of authorized patches and manifests.
     access_check: AccessCheck,
+    /// The realm of this server, part of the id of the additional manifests.
+    realm_id: Option<String>,
+    /// The kinds of resources the additional manifests of an app are looked for in when it stops,
+    /// discovered once (`KubernetesManifestsRemover.getSupportedResources`).
+    manifest_kinds: tokio::sync::OnceCell<Vec<ApiResource>>,
 }
 
 impl std::fmt::Debug for KubernetesBackend {
@@ -351,6 +356,8 @@ impl KubernetesBackend {
             config,
             registry,
             access_check: Arc::new(|_| true),
+            realm_id: None,
+            manifest_kinds: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -365,7 +372,15 @@ impl KubernetesBackend {
             config,
             registry,
             access_check: Arc::new(|_| true),
+            realm_id: None,
+            manifest_kinds: tokio::sync::OnceCell::new(),
         }
+    }
+
+    /// Sets the realm of this server (`proxy.realm-id`), part of the id of the additional manifests.
+    pub fn with_realm_id(mut self, realm_id: Option<String>) -> Self {
+        self.realm_id = realm_id;
+        self
     }
 
     /// Uses the given closure to evaluate the access control of authorized patches and manifests.
@@ -423,6 +438,7 @@ impl KubernetesBackend {
     ) -> Result<(), BackendError> {
         let extension = KubernetesSpecExtension::of(context.spec);
         let manifest_id = manifest::manifest_id(
+            self.realm_id.as_deref(),
             context.proxy.spec_id.as_deref().unwrap_or_default(),
             context.proxy.user_id.as_deref().unwrap_or_default(),
         );
@@ -776,6 +792,7 @@ impl ContainerBackend for KubernetesBackend {
 
             // the manifests of this app, except the persistent ones
             let manifest_id = manifest::manifest_id(
+                self.realm_id.as_deref(),
                 proxy.spec_id.as_deref().unwrap_or_default(),
                 proxy.user_id.as_deref().unwrap_or_default(),
             );
@@ -1007,23 +1024,25 @@ impl KubernetesBackend {
     async fn delete_additional_manifests(&self, namespace: &str, manifest_id: &str) {
         // only the resources that are not persistent are removed
         let selector = format!(
-            "{}={manifest_id},{}=false",
+            "{}=true,{}={manifest_id},{}=false",
+            manifest::ADDITIONAL_MANIFEST_LABEL,
             manifest::MANIFEST_ID_LABEL,
             manifest::PERSISTENT_MANIFEST_LABEL
         );
-        for kind in [
-            ("v1", "Secret"),
-            ("v1", "ConfigMap"),
-            ("v1", "PersistentVolumeClaim"),
-            ("v1", "Service"),
-            ("v1", "ServiceAccount"),
-        ] {
-            let gvk = parse_api_version(kind.0, kind.1);
-            let resource = ApiResource::from_gvk(&gvk);
-            let api: Api<DynamicObject> =
-                Api::namespaced_with(self.client.clone(), namespace, &resource);
-            let parameters = ListParams::default().labels(&selector);
-            if let Ok(list) = api.list(&parameters).await {
+        // a manifest may name its own namespace, so every namespace of the apps is searched, as Java does
+        let mut namespaces = self.config.app_namespaces.clone();
+        if !namespaces.iter().any(|candidate| candidate == namespace) {
+            namespaces.push(namespace.to_string());
+        }
+        for resource in self.manifest_kinds().await {
+            for namespace in &namespaces {
+                let api: Api<DynamicObject> =
+                    Api::namespaced_with(self.client.clone(), namespace, resource);
+                let parameters = ListParams::default().labels(&selector);
+                // no access to the kind in this namespace: nothing of it can have been created there
+                let Ok(list) = api.list(&parameters).await else {
+                    continue;
+                };
                 for object in list.items {
                     let name = object.name_any();
                     let _ = api
@@ -1032,6 +1051,44 @@ impl KubernetesBackend {
                 }
             }
         }
+    }
+
+    /// Every namespaced kind of resource of the cluster that can be listed and deleted, discovered once.
+    /// When the discovery fails, the kinds that additional manifests usually create.
+    async fn manifest_kinds(&self) -> &[ApiResource] {
+        self.manifest_kinds
+            .get_or_init(|| async {
+                use kube::discovery::{verbs, Discovery, Scope};
+                match Discovery::new(self.client.clone()).run().await {
+                    Ok(discovery) => discovery
+                        .groups()
+                        .flat_map(|group| group.recommended_resources())
+                        .filter(|(_, capabilities)| {
+                            capabilities.scope == Scope::Namespaced
+                                && capabilities.supports_operation(verbs::LIST)
+                                && capabilities.supports_operation(verbs::DELETE)
+                        })
+                        .map(|(resource, _)| resource)
+                        .collect(),
+                    Err(error) => {
+                        tracing::warn!(
+                            "cannot discover the resources of the cluster, the additional manifests \
+                             of stopped apps are only removed for the common kinds: {error}"
+                        );
+                        [
+                            ("v1", "Secret"),
+                            ("v1", "ConfigMap"),
+                            ("v1", "PersistentVolumeClaim"),
+                            ("v1", "Service"),
+                            ("v1", "ServiceAccount"),
+                        ]
+                        .into_iter()
+                        .map(|(version, kind)| ApiResource::from_gvk(&parse_api_version(version, kind)))
+                        .collect()
+                    }
+                }
+            })
+            .await
     }
 }
 

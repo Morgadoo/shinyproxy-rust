@@ -71,11 +71,16 @@ pub fn service_name(proxy_id: &str, index: i64) -> String {
 
 /// The id that groups the additional manifests of one app of one user.
 ///
-/// `KubernetesManifestsRemover.getManifestId` hashes the spec and the user, so that the label is a valid
-/// label value for every user name.
-pub fn manifest_id(spec_id: &str, user_id: &str) -> String {
+/// `KubernetesManifestsRemover.getManifestId`: the SHA-1 of `{realmId}-shinyproxy-{specId}-shinyproxy-{userId}`
+/// (`null` without a realm), so that the label is a valid label value for every user name, the manifests
+/// of two realms in one namespace stay apart, and the manifests the Java implementation created are
+/// recognised.
+pub fn manifest_id(realm_id: Option<&str>, spec_id: &str, user_id: &str) -> String {
     use sha1::Digest;
-    let digest = sha1::Sha1::digest(format!("{spec_id}/{user_id}").as_bytes());
+    let realm_id = realm_id.unwrap_or("null");
+    let digest = sha1::Sha1::digest(
+        format!("{realm_id}-shinyproxy-{spec_id}-shinyproxy-{user_id}").as_bytes(),
+    );
     hex::encode(digest)
 }
 
@@ -808,9 +813,12 @@ mod tests {
             "sp-pod-abc-0.sp-headless-service.shiny.svc.cluster.local"
         );
         // the manifest id is stable and a valid label value
-        let id = manifest_id("01_hello", "jack");
-        assert_eq!(id, manifest_id("01_hello", "jack"));
-        assert_ne!(id, manifest_id("01_hello", "jeff"));
+        let id = manifest_id(None, "01_hello", "jack");
+        assert_eq!(id, manifest_id(None, "01_hello", "jack"));
+        assert_ne!(id, manifest_id(None, "01_hello", "jeff"));
+        assert_ne!(id, manifest_id(Some("realm"), "01_hello", "jack"));
+        // Sha1.hash("null-shinyproxy-01_hello-shinyproxy-jack") of the Java implementation
+        assert_eq!(id, "6db08a59b8c88c2ebf4a0295853354a6470474b1");
         assert!(id
             .chars()
             .all(|character| character.is_ascii_alphanumeric()));

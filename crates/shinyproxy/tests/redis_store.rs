@@ -427,7 +427,7 @@ async fn only_one_server_of_a_realm_is_the_leader() {
     let client = redis::Client::open(url).expect("client");
     let mut connection = client.get_connection().expect("connection");
     let holder: Option<String> = redis::cmd("GET")
-        .arg(format!("shinyproxy_{realm}__leader"))
+        .arg(format!("shinyproxy_{realm}__locks:GlobalExecuteService"))
         .query(&mut connection)
         .expect("lock");
     let holder = holder.expect("the lock is taken");
@@ -440,7 +440,7 @@ async fn only_one_server_of_a_realm_is_the_leader() {
 
     // the lock expires, so a server that disappears does not block the realm forever
     let ttl: i64 = redis::cmd("TTL")
-        .arg(format!("shinyproxy_{realm}__leader"))
+        .arg(format!("shinyproxy_{realm}__locks:GlobalExecuteService"))
         .query(&mut connection)
         .expect("ttl");
     assert!(ttl > 0 && ttl <= 30, "the lock must expire: {ttl}");

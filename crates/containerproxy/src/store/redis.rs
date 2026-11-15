@@ -82,7 +82,7 @@ impl RedisStores {
 
         Ok(RedisStores {
             client,
-            prefix: format!("shinyproxy_{}", realm_id.unwrap_or_default()),
+            prefix: key_prefix(realm_id),
             registry,
         })
     }
@@ -1080,6 +1080,12 @@ impl RedisVersionStore {
     }
 }
 
+/// The start of every key of a realm: Java concatenates the realm id, so without one the keys are
+/// `shinyproxy_null__...`.
+fn key_prefix(realm_id: Option<&str>) -> String {
+    format!("shinyproxy_{}", realm_id.unwrap_or("null"))
+}
+
 /// Renews the lock `KEYS[1]` for `ARGV[2]` seconds when `ARGV[1]` holds it; answers 1 when it did.
 const RENEW_IF_OWNER: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then \
      return redis.call('EXPIRE', KEYS[1], ARGV[2]) else return 0 end";
@@ -1090,7 +1096,9 @@ const DELETE_IF_OWNER: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then \
 
 /// A lock in Redis, used to elect the leader of a realm (`RedisLockRegistry`).
 ///
-/// The key `shinyproxy_{realmId}__leader` holds the runtime id of the leader and expires, so a server that
+/// The key `shinyproxy_{realmId}__locks:GlobalExecuteService` (the key `RedisLockRegistry` gives the lock of
+/// the `GlobalExecuteService` role, so Java and Rust servers of one realm elect one leader) holds the
+/// runtime id of the leader and expires, so a server that
 /// disappears loses the lock automatically.
 #[derive(Debug, Clone)]
 pub struct RedisLock {
@@ -1101,7 +1109,7 @@ pub struct RedisLock {
 impl RedisLock {
     /// The leader lock of a realm.
     pub fn leader(stores: RedisStores) -> Self {
-        let key = format!("{}__leader", stores.prefix);
+        let key = format!("{}__locks:GlobalExecuteService", stores.prefix);
         RedisLock { stores, key }
     }
 
@@ -1228,6 +1236,34 @@ mod tests {
         assert_eq!(lock.holder(), None);
         assert!(lock.acquire("server-b", ttl));
         lock.release("server-b");
+    }
+
+    #[test]
+    fn a_java_server_that_holds_the_lock_stays_the_only_leader() {
+        let Some(stores) = test_stores("java-leader") else {
+            return;
+        };
+        let mut connection = stores.connection().expect("connection");
+        // what Spring's RedisLockRegistry writes: its client id, with an expiry in milliseconds
+        let key = format!("{}__locks:GlobalExecuteService", stores.prefix);
+        let _: () = redis::cmd("SET")
+            .arg(&key)
+            .arg("a-java-client-id")
+            .arg("PX")
+            .arg(60_000)
+            .query(&mut connection)
+            .expect("set");
+
+        let lock = stores.leader_lock();
+        assert!(!lock.acquire("rust-server", std::time::Duration::from_secs(30)));
+        assert_eq!(lock.holder().as_deref(), Some("a-java-client-id"));
+    }
+
+    #[test]
+    fn the_keys_of_a_server_without_realm_are_those_of_java() {
+        // "shinyproxy_" + identifierService.realmId + "__active_proxies" with a null realm id
+        assert_eq!(key_prefix(None), "shinyproxy_null");
+        assert_eq!(key_prefix(Some("my-realm")), "shinyproxy_my-realm");
     }
 
     #[test]

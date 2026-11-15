@@ -260,7 +260,9 @@ pub async fn create_async(
             let config = kubernetes::KubernetesConfig::from_settings(settings)
                 .map_err(CreateError::Configuration)?;
             let mut backend =
-                kubernetes::KubernetesBackend::connect(config, context.registry.clone()).await?;
+                kubernetes::KubernetesBackend::connect(config, context.registry.clone())
+                    .await?
+                    .with_realm_id(context.realm_id.clone());
             if let Some(access_check) = context.access_check.clone() {
                 backend = backend.with_access_check(access_check);
             }
