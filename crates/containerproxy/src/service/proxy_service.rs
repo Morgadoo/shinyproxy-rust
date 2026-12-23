@@ -35,12 +35,14 @@ use dashmap::DashMap;
 
 use crate::backend::{BackendError, ContainerBackend, StartContext};
 use crate::config::Settings;
+use crate::dataplane::tunnels::{Owner, Tunnels};
 use crate::events::{Event, EventBus};
 use crate::model::proxy::{now_millis, Container, Proxy, ProxyStatus, ProxyStopReason};
 use crate::model::runtime_value::{RuntimeValue, TARGET_ID};
 use crate::model::spec::ProxySpec;
 use crate::service::identifier::Identifiers;
 use crate::service::runtime_values::RuntimeValueService;
+use crate::service::sharing::ProxySharingDispatcher;
 use crate::spec::expression::{ExpressionContextBuilder, SpelResolver, UserContext};
 use crate::store::{HeartbeatStore, ProxyStore};
 
@@ -77,6 +79,10 @@ pub struct ProxyService {
     heartbeats: Arc<dyn HeartbeatStore>,
     /// Held while a proxy is created that counts towards a limit of the server or the app.
     capacity: std::sync::Mutex<()>,
+    /// The proxies whose start is running on this server.
+    starting: DashMap<String, ()>,
+    /// The open WebSockets, which end with their app.
+    tunnels: Tunnels,
     backend: Arc<dyn ContainerBackend>,
     runtime_values: RuntimeValueService,
     events: EventBus,
@@ -85,7 +91,7 @@ pub struct ProxyService {
     /// When the last proxy was stopped, used by `is_busy` (`/actuator/recyclable`).
     last_stop: DashMap<(), i64>,
     /// The dispatchers of the app definitions that use pre-started, shared containers.
-    sharing: DashMap<String, Arc<crate::service::sharing::ProxySharingDispatcher>>,
+    sharing: DashMap<String, Arc<ProxySharingDispatcher>>,
     shutting_down: AtomicBool,
 }
 
@@ -115,6 +121,8 @@ impl ProxyService {
             store,
             heartbeats,
             capacity: std::sync::Mutex::default(),
+            starting: DashMap::new(),
+            tunnels: Tunnels::default(),
             backend,
             runtime_values,
             events,
@@ -135,16 +143,13 @@ impl ProxyService {
     pub fn register_sharing(
         &self,
         spec_id: impl Into<String>,
-        dispatcher: Arc<crate::service::sharing::ProxySharingDispatcher>,
+        dispatcher: Arc<ProxySharingDispatcher>,
     ) {
         self.sharing.insert(spec_id.into(), dispatcher);
     }
 
     /// The dispatcher of an app definition, when it uses shared containers.
-    pub fn sharing_dispatcher(
-        &self,
-        spec_id: &str,
-    ) -> Option<Arc<crate::service::sharing::ProxySharingDispatcher>> {
+    pub fn sharing_dispatcher(&self, spec_id: &str) -> Option<Arc<ProxySharingDispatcher>> {
         self.sharing.get(spec_id).map(|entry| entry.value().clone())
     }
 
@@ -244,7 +249,11 @@ impl ProxyService {
         // limit (between the servers of a realm it stays best effort)
         let _limited = (self.settings.proxy.max_total_instances() >= 0
             || spec.max_total_instances >= 0)
-            .then(|| self.capacity.lock().unwrap_or_else(|lock| lock.into_inner()));
+            .then(|| {
+                self.capacity
+                    .lock()
+                    .unwrap_or_else(|lock| lock.into_inner())
+            });
         self.validate_capacity(spec)?;
         self.actions_in_progress.insert(proxy.id.clone(), ());
         self.store.add_proxy(&proxy);
@@ -259,7 +268,9 @@ impl ProxyService {
         user: &UserContext,
     ) -> Result<Proxy, StartError> {
         let proxy_id = proxy.id.clone();
+        self.starting.insert(proxy_id.clone(), ());
         let result = self.start_proxy_inner(proxy, spec, user).await;
+        self.starting.remove(&proxy_id);
         self.finish_action(&proxy_id);
         result
     }
@@ -359,8 +370,12 @@ impl ProxyService {
             }
         }
 
-        // the app has to answer before the proxy is considered up
-        if !wait_until_reachable(&proxy, self.container_wait_time()).await {
+        // the app has to answer before the proxy is considered up; nobody waits for an app that was stopped
+        let reachable = tokio::select! {
+            reachable = wait_until_reachable(&proxy, self.container_wait_time()) => reachable,
+            _ = self.stopped_while_starting(&proxy.id) => true,
+        };
+        if !reachable {
             self.fail_start(&proxy, "Container did not respond in time")
                 .await;
             return Err(StartError::Timeout);
@@ -400,8 +415,30 @@ impl ProxyService {
     ) -> Result<(), StartError> {
         self.actions_in_progress.insert(proxy.id.clone(), ());
 
-        let stopping = proxy.with_status(ProxyStatus::Stopping);
+        let mut stopping = proxy.with_status(ProxyStatus::Stopping);
         self.store.update_proxy(&stopping);
+        self.tunnels.end(&Owner::Proxy(proxy.id.clone()));
+
+        // An app that is still starting is only gone when its start noticed: until then its container may
+        // exist (or be created any moment), so it keeps counting towards the limits. Otherwise starting and
+        // stopping in a loop would run any number of containers at the same time.
+        if self.starting.contains_key(&proxy.id) {
+            if let Some(dispatcher) = proxy
+                .spec_id
+                .as_deref()
+                .and_then(|spec_id| self.sharing_dispatcher(spec_id))
+            {
+                dispatcher.remove_pending(&proxy.id);
+            }
+            while self.starting.contains_key(&proxy.id) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // the start may have added the container just before it saw that it has to stop
+            if let Some(current) = self.store.proxy(&proxy.id) {
+                stopping = current.with_status(ProxyStatus::Stopping);
+                self.store.update_proxy(&stopping);
+            }
+        }
 
         // an app that uses a shared container only gives its seat back; the container itself stays for the
         // next user (the scaler decides what happens to it)
@@ -411,14 +448,7 @@ impl ProxyService {
             .and_then(|spec_id| self.sharing_dispatcher(spec_id));
         match shared {
             Some(dispatcher) => {
-                if let Some(seat) = dispatcher.stop_proxy(&stopping) {
-                    self.events.publish(Event::SeatReleased {
-                        spec_id: stopping.spec_id.clone().unwrap_or_default(),
-                        seat_id: seat.id,
-                        proxy_id: stopping.id.clone(),
-                        crashed: reason == ProxyStopReason::Crashed,
-                    });
-                }
+                self.release_seat(&dispatcher, &stopping, reason == ProxyStopReason::Crashed);
             }
             None => {
                 if let Err(error) = self.backend.stop_proxy(&stopping).await {
@@ -458,6 +488,7 @@ impl ProxyService {
         self.actions_in_progress.insert(proxy.id.clone(), ());
         let pausing = proxy.with_status(ProxyStatus::Pausing);
         self.store.update_proxy(&pausing);
+        self.tunnels.end(&Owner::Proxy(proxy.id.clone()));
 
         let result = match self.backend.pause_proxy(&pausing).await {
             Ok(()) => {
@@ -511,8 +542,7 @@ impl ProxyService {
                         "Proxy failed to resume: container did not respond in time [proxyId: {}]",
                         resuming.id
                     );
-                    self.store.update_proxy(&resuming);
-                    self.finish_action(&proxy.id);
+                    let _ = self.stop_proxy(&resuming, ProxyStopReason::Unknown).await;
                     return Err(StartError::Timeout);
                 }
                 let up = resuming.with_status(ProxyStatus::Up);
@@ -526,6 +556,8 @@ impl ProxyService {
             }
             Err(error) => {
                 tracing::warn!("Proxy failed to resume [proxyId: {}]: {error}", proxy.id);
+                // an app that cannot be resumed is of no use to the user, and would stay forever
+                let _ = self.stop_proxy(&resuming, ProxyStopReason::Unknown).await;
                 Err(StartError::Backend(error.to_string()))
             }
         };
@@ -677,13 +709,51 @@ impl ProxyService {
                 false
             }
             _ => {
-                if let Err(error) = self.backend.stop_proxy(starting).await {
-                    tracing::warn!("Error while cleaning up pending proxy: {error}");
+                let shared = starting
+                    .spec_id
+                    .as_deref()
+                    .and_then(|spec_id| self.sharing_dispatcher(spec_id));
+                match shared {
+                    // the seat was claimed after the app was stopped, so nobody else gives it back
+                    Some(dispatcher) => self.release_seat(&dispatcher, starting, false),
+                    None => {
+                        if let Err(error) = self.backend.stop_proxy(starting).await {
+                            tracing::warn!("Error while cleaning up pending proxy: {error}");
+                        }
+                    }
                 }
                 tracing::info!("Pending proxy cleaned up [proxyId: {}]", starting.id);
                 true
             }
         }
+    }
+
+    /// Gives the seat of an app back and tells the scaler.
+    fn release_seat(&self, dispatcher: &ProxySharingDispatcher, proxy: &Proxy, crashed: bool) {
+        if let Some(seat) = dispatcher.stop_proxy(proxy) {
+            self.events.publish(Event::SeatReleased {
+                spec_id: proxy.spec_id.clone().unwrap_or_default(),
+                seat_id: seat.id,
+                proxy_id: proxy.id.clone(),
+                crashed,
+            });
+        }
+    }
+
+    /// Waits until an app that is starting was stopped (by this or another server).
+    async fn stopped_while_starting(&self, proxy_id: &str) {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            match self.store.shared_proxy(proxy_id).await {
+                Some(proxy) if proxy.status == ProxyStatus::New => {}
+                _ => return,
+            }
+        }
+    }
+
+    /// The open WebSockets.
+    pub fn tunnels(&self) -> &Tunnels {
+        &self.tunnels
     }
 
     fn finish_action(&self, proxy_id: &str) {

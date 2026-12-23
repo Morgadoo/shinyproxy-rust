@@ -85,6 +85,18 @@ pub fn validate(settings: &Settings, unknown_properties: &[String]) -> Vec<Diagn
         ));
     }
 
+    if proxy.authentication().eq_ignore_ascii_case("none")
+        && proxy.max_total_instances() < 0
+        && proxy.max_app_starts_per_minute() < 0
+    {
+        diagnostics.push(Diagnostic::warning(
+            "WARNING: Everybody who reaches this server can start any number of apps, because \
+             proxy.authentication is none. Set proxy.max-total-instances and \
+             proxy.max-app-starts-per-minute when it is reachable from the internet (see \
+             docs/HARDENING.md).",
+        ));
+    }
+
     if redis_store {
         if !redis_sessions {
             diagnostics.push(Diagnostic::warning(
@@ -188,8 +200,15 @@ mod tests {
 
     #[test]
     fn clean_configuration_has_no_diagnostics() {
-        let settings = settings("proxy:\n  port: 8080\n  container-backend: docker\n");
-        assert!(validate(&settings, &[]).is_empty());
+        let clean = "proxy:\n  port: 8080\n  authentication: simple\n";
+        assert!(validate(&settings(clean), &[]).is_empty());
+
+        // a server without authentication needs a limit
+        let open = "proxy:\n  authentication: none\n";
+        let text = messages(&validate(&settings(open), &[]));
+        assert!(text.contains("proxy.max-total-instances"), "{text}");
+        let limited = format!("{open}  max-total-instances: 50\n");
+        assert!(validate(&settings(&limited), &[]).is_empty());
     }
 
     #[test]

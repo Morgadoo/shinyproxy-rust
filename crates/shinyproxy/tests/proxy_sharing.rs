@@ -503,3 +503,39 @@ async fn recovery_and_pre_initialized_containers_are_incompatible() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn stopping_an_app_that_waits_for_a_seat_does_not_lose_a_seat() {
+    let instance = TestInstance::start(&config(
+        "      minimum-seats-available: 1\n      seats-per-container: 1\n",
+    ))
+    .await;
+    wait_for_seats(&instance, 1).await;
+    let scaler = instance.state.sharing_scalers[0].clone();
+
+    // jack has the only seat, so jeff waits for the next container; he gives up, and then jack leaves
+    let jack = instance.login("jack", "password").await;
+    let jack_app = start_app(&instance, &jack).await;
+    let jeff = instance.login("jeff", "password").await;
+    let started: serde_json::Value = jeff
+        .post(instance.url("/app_i/01_hello/_"))
+        .send()
+        .await
+        .expect("start request")
+        .json()
+        .await
+        .expect("json");
+    let waiting = started["data"]["id"].as_str().expect("id").to_string();
+    for (client, proxy_id) in [(&jeff, &waiting), (&jack, &jack_app)] {
+        client
+            .put(instance.url(&format!("/api/proxy/{proxy_id}/status")))
+            .json(&serde_json::json!({"status": "Stopping"}))
+            .send()
+            .await
+            .expect("stop request");
+    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(scaler.seats().claimed_count(), 0, "nobody uses a seat");
+    assert!(scaler.seats().unclaimed_count() >= 1);
+    instance.stop();
+}

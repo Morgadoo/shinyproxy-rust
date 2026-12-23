@@ -135,6 +135,9 @@ Property names are matched leniently: `port-range-start`, `portRangeStart` and `
 | `proxy.logo-style` | value | supported |
 | `proxy.logo-url` | value | supported |
 | `proxy.logo-width` | value | supported |
+| `proxy.max-app-starts-per-minute` | value | supported |
+| `proxy.max-failed-logins` | value | supported |
+| `proxy.max-sessions` | value | supported |
 | `proxy.max-total-instances` | value | supported |
 | `proxy.monitoring.grafana-url` | value | supported |
 | `proxy.ms-graph.api-url` | value | supported |
@@ -336,6 +339,7 @@ Property names are matched leniently: `port-range-start`, `portRangeStart` and `
 | `proxy.webservice.authentication-request-body` | value | supported |
 | `proxy.webservice.authentication-url` | value | supported |
 | `proxy.webservice.groups-expression` | value | supported |
+| `server.forward-headers-strategy` | value | supported |
 | `server.frame-options` | value | supported |
 | `server.secure-cookies` | value | supported |
 | `server.servlet.context-path` | value | supported |

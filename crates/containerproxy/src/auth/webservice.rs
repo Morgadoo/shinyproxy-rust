@@ -125,7 +125,7 @@ impl WebServiceAuthenticationBackend {
 
     /// Sends the credentials to the web service and returns its answer.
     pub async fn call(&self, form: &LoginForm) -> Result<Option<String>, AuthError> {
-        let client = reqwest::Client::new();
+        let client = crate::util::http_client();
         let response = client
             .post(&self.url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")

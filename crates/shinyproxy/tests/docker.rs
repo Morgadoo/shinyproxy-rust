@@ -610,6 +610,36 @@ async fn apps_can_be_paused_and_resumed() {
         "the container of a paused app is stopped but still exists"
     );
 
+    // another app starts meanwhile; it must not get the port of the paused one, which would take over
+    // its requests and keep it from ever starting again
+    let port_of = |proxy_id: &str| {
+        let proxy = instance.state.proxies.proxy(proxy_id).expect("the proxy");
+        proxy.targets[""].rsplit(':').next().unwrap().to_string()
+    };
+    let paused_port = port_of(&proxy_id);
+    let root = instance.login("root", "rootpw").await;
+    let started: serde_json::Value = root
+        .post(instance.url("/app_i/01_hello/_"))
+        .send()
+        .await
+        .expect("start request")
+        .json()
+        .await
+        .expect("json");
+    let other_id = started["data"]["id"].as_str().expect("id").to_string();
+    let status: serde_json::Value = root
+        .get(instance.url(&format!(
+            "/api/proxy/{other_id}/status?watch=true&timeout=60"
+        )))
+        .send()
+        .await
+        .expect("status request")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(status["data"]["status"], "Up", "{status}");
+    assert_ne!(port_of(&other_id), paused_port);
+
     // resuming starts the container again and the app is reachable
     let response = jack
         .put(instance.url(&format!("/api/proxy/{proxy_id}/status")))
@@ -654,6 +684,6 @@ async fn apps_can_be_paused_and_resumed() {
     assert_eq!(response.status(), 200);
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-    cleanup(&[proxy_id]).await;
+    cleanup(&[proxy_id, other_id]).await;
     instance.stop();
 }

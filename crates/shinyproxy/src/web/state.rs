@@ -27,7 +27,7 @@ use std::sync::Arc;
 use containerproxy::auth::{self, AuthBackend, AuthenticatedUser};
 use containerproxy::backend::{self, ContainerBackend, PortAllocator};
 use containerproxy::config::{RawConfig, Settings};
-use containerproxy::dataplane::{ProxyRouter, WebSocketCounter};
+use containerproxy::dataplane::WebSocketCounter;
 use containerproxy::events::EventBus;
 use containerproxy::model::runtime_value::{RuntimeValue, RuntimeValueRegistry};
 use containerproxy::model::spec::ProxySpec;
@@ -42,6 +42,8 @@ use containerproxy::store::{
     HeartbeatStore, MemoryHeartbeatStore, MemoryProxyStore, ProxyStore, RedisStores,
 };
 use containerproxy::web::{SecurityHeaders, TemplateEngine};
+
+use super::protection::{ClientAddress, LoginGuard, Throttle};
 
 use crate::spec_provider::{ShinyProxySpecProvider, SpecError};
 use crate::web::model::LogoInfo;
@@ -76,8 +78,6 @@ pub struct AppState {
     pub store: Arc<dyn ProxyStore>,
     /// Last heartbeat per proxy.
     pub heartbeats: Arc<dyn HeartbeatStore>,
-    /// The data plane router.
-    pub router: Arc<ProxyRouter>,
     /// The container backend.
     pub backend: Arc<dyn ContainerBackend>,
     /// Recovery of apps that are still running (`proxy.recover-running-proxies`).
@@ -104,6 +104,12 @@ pub struct AppState {
     /// never change while it runs.
     /// Serializes the starts of one user, see [`AppState::lock_starts`].
     start_locks: StartLocks,
+    /// Limits the failed logins (`proxy.max-failed-logins`).
+    pub logins: LoginGuard,
+    /// Limits the starts of apps (`proxy.max-app-starts-per-minute`).
+    starts: Throttle<StartedBy>,
+    /// Limits the issue reports, each of which is a mail.
+    issues: Throttle<StartedBy>,
     proxy_header_cache:
         dashmap::DashMap<String, (i64, Arc<std::collections::BTreeMap<String, String>>)>,
     /// The scalers of the app definitions that use pre-started, shared containers.
@@ -467,7 +473,6 @@ impl AppState {
             proxies,
             store,
             heartbeats,
-            router: Arc::new(ProxyRouter::new()),
             recovery,
             release,
             leader,
@@ -485,6 +490,12 @@ impl AppState {
                 }
             },
             proxy_header_cache: dashmap::DashMap::new(),
+            logins: LoginGuard::new(settings.proxy.max_failed_logins()),
+            starts: Throttle::new(
+                settings.proxy.max_app_starts_per_minute(),
+                std::time::Duration::from_secs(60),
+            ),
+            issues: Throttle::new(10, std::time::Duration::from_secs(5 * 60)),
             start_locks: StartLocks::default(),
             sharing_scalers,
             metrics,
@@ -517,10 +528,12 @@ impl AppState {
             scaler.clone().spawn();
         }
         if !self.sharing_scalers.is_empty() {
-            let state = self.clone();
+            // a seat that is not handled is lost, and handling one can take as long as starting a container:
+            // so one task only listens (and never falls behind) and another one does the work
+            let (released, mut seats) = tokio::sync::mpsc::unbounded_channel();
             let mut events = self.proxies.events().subscribe();
             tokio::spawn(async move {
-                while let Ok(event) = events.recv().await {
+                while let Some(event) = EventBus::next(&mut events).await {
                     if let containerproxy::events::Event::SeatReleased {
                         spec_id,
                         seat_id,
@@ -528,10 +541,18 @@ impl AppState {
                         ..
                     } = event
                     {
-                        for scaler in &state.sharing_scalers {
-                            if scaler.spec().id == spec_id {
-                                scaler.seat_released(&seat_id, crashed).await;
-                            }
+                        if released.send((spec_id, seat_id, crashed)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            let state = self.clone();
+            tokio::spawn(async move {
+                while let Some((spec_id, seat_id, crashed)) = seats.recv().await {
+                    for scaler in &state.sharing_scalers {
+                        if scaler.spec().id == spec_id {
+                            scaler.seat_released(&seat_id, crashed).await;
                         }
                     }
                 }
@@ -582,13 +603,10 @@ impl AppState {
 
         let state = self.clone();
         tokio::spawn(async move {
-            let recovered = state
+            state
                 .recovery
                 .recover(&state.backend, &state.store, &state.heartbeats)
                 .await;
-            for proxy in &recovered {
-                state.router.add_mappings(proxy);
-            }
 
             // the timers that release inactive and expired apps run for the lifetime of the process
             state.release.clone().spawn();
@@ -601,13 +619,10 @@ impl AppState {
         let state = self.clone();
         let user_id = user_id.to_string();
         tokio::spawn(async move {
-            let stopped = state
+            state
                 .release
                 .on_logout(&user_id, &|proxy| state.stop_on_logout(proxy))
                 .await;
-            for proxy_id in stopped {
-                state.router.remove_mappings(&proxy_id);
-            }
         });
     }
 
@@ -1012,6 +1027,31 @@ impl AppState {
         self.start_locks.of(user_id).lock().await
     }
 
+    /// The client a request comes from (see [`ClientAddress`]).
+    pub fn client_address(&self, request: &axum::extract::Request) -> ClientAddress {
+        ClientAddress::of(request, self.settings.server.trusts_forward_headers())
+    }
+
+    /// Counts the start of an app for `proxy.max-app-starts-per-minute`; the error is how long to wait.
+    ///
+    /// Both the user and the client count: without authentication every new session is another user.
+    pub fn count_start(
+        &self,
+        client: ClientAddress,
+        user: &AuthenticatedUser,
+    ) -> Result<(), std::time::Duration> {
+        StartedBy::count(&self.starts, client, user)
+    }
+
+    /// Counts an issue report; the error is how long to wait.
+    pub fn count_issue(
+        &self,
+        client: ClientAddress,
+        user: &AuthenticatedUser,
+    ) -> Result<(), std::time::Duration> {
+        StartedBy::count(&self.issues, client, user)
+    }
+
     /// Checks `max-instances` of an app for a user: the error is the limit that is reached. Call it while
     /// holding [`AppState::lock_starts`].
     pub fn check_max_instances(&self, user: &AuthenticatedUser, spec_id: &str) -> Result<(), i64> {
@@ -1086,6 +1126,26 @@ pub fn grafana_url(settings: &Settings) -> Option<String> {
         .as_deref()
         .map(|url| url.trim_end_matches('/').to_string())
         .filter(|url| !url.is_empty())
+}
+
+/// Who did something that is limited.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum StartedBy {
+    Client(std::net::IpAddr),
+    User(String),
+}
+
+impl StartedBy {
+    fn count(
+        throttle: &Throttle<StartedBy>,
+        client: ClientAddress,
+        user: &AuthenticatedUser,
+    ) -> Result<(), std::time::Duration> {
+        if let ClientAddress::Client(address) = client {
+            throttle.count(StartedBy::Client(address))?;
+        }
+        throttle.count(StartedBy::User(user.id.clone()))
+    }
 }
 
 /// A fixed set of locks, one picked per user: a lock per user would grow without bound (every visitor is a

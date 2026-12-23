@@ -46,7 +46,13 @@ pub struct SimpleAuthenticationBackend {
     /// A valid bcrypt hash with the cost of the configured hashes, checked for unknown users so that they
     /// take as long as known ones (which reveals which user names exist otherwise).
     dummy_hash: Option<String>,
+    /// Checking a password hash takes a core for a good part of a second; half of the cores always stay
+    /// available for everybody who is logged in already.
+    checks: tokio::sync::Semaphore,
 }
+
+/// How long a login waits for its turn before it is refused.
+const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl SimpleAuthenticationBackend {
     /// Creates the backend from the configured users.
@@ -70,6 +76,9 @@ impl SimpleAuthenticationBackend {
             users,
             case_sensitive,
             dummy_hash,
+            checks: tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1)),
+            ),
         }
     }
 
@@ -108,6 +117,10 @@ impl AuthBackend for SimpleAuthenticationBackend {
     /// concurrent logins do not stall the proxied apps and WebSockets served by the same worker threads.
     async fn authenticate_async(&self, form: &LoginForm) -> Result<AuthenticatedUser, AuthError> {
         let (user, configured) = self.candidate(form);
+        let _turn = match tokio::time::timeout(CHECK_TIMEOUT, self.checks.acquire()).await {
+            Ok(Ok(turn)) => turn,
+            _ => return Err(AuthError::Backend("too many logins at once".to_string())),
+        };
         let candidate = form.password.clone();
         let matches = tokio::task::spawn_blocking(move || verify_password(&candidate, &configured))
             .await

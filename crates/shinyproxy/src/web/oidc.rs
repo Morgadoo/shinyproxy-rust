@@ -86,8 +86,11 @@ pub async fn callback(
 
     if let Some(error) = query.get("error") {
         tracing::error!(
-            "OpenID Connect provider reported an error: {error} ({})",
-            query.get("error_description").cloned().unwrap_or_default()
+            "OpenID Connect provider reported an error: {} ({})",
+            containerproxy::util::for_log(error),
+            containerproxy::util::for_log(
+                query.get("error_description").map_or("", String::as_str)
+            )
         );
         return auth_error(&state);
     }

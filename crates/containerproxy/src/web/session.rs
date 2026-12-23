@@ -26,7 +26,12 @@
 //! state). The cookie is named `JSESSIONID` for in-memory sessions and `SESSION` when sessions are
 //! stored in Redis, matching the Java behaviour.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
 use serde::{Deserialize, Serialize};
+use tower_sessions::session::{Id, Record};
 use tower_sessions::Session;
 
 use crate::auth::AuthenticatedUser;
@@ -155,29 +160,50 @@ pub fn same_site(value: &str) -> tower_sessions::cookie::SameSite {
     }
 }
 
-/// In-memory sessions that are removed once they expired.
+/// In-memory sessions that are removed once they expired, and that cannot fill the memory.
 ///
-/// `tower_sessions::MemoryStore` only *hides* an expired session; it never removes it. A session is
-/// stored for every request without a cookie (with the requested URL for a page), so a scanner or a
-/// script would make the memory grow until the server is killed. This store removes the expired sessions
-/// at most every [`MemorySessionStore::PURGE_INTERVAL`], when sessions are created.
-#[derive(Debug, Clone, Default)]
+/// `tower_sessions::MemoryStore` only *hides* an expired session; it never removes it. This store removes the
+/// expired sessions at most every [`MemorySessionStore::PURGE_INTERVAL`], when sessions are created.
+///
+/// That alone is not enough on the internet: a session is stored for every request without a cookie, so a
+/// script that ignores cookies creates tens of thousands per second, long before any of them expires. When
+/// the store is full, the sessions nobody came back to are removed first (the ones of such a script), then the
+/// ones that were not used for the longest time.
+#[derive(Debug, Clone)]
 pub struct MemorySessionStore {
-    sessions: std::sync::Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<tower_sessions::session::Id, tower_sessions::session::Record>,
-        >,
-    >,
-    last_purge: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    sessions: Arc<Mutex<HashMap<Id, StoredSession>>>,
+    last_purge: Arc<Mutex<Option<Instant>>>,
+    capacity: usize,
+}
+
+#[derive(Debug)]
+struct StoredSession {
+    record: Record,
+    /// Whether the session belongs to somebody: a later request sent its cookie, or a user logged in with it.
+    in_use: bool,
+    last_used: Instant,
 }
 
 impl MemorySessionStore {
     /// How often the expired sessions are removed.
     pub const PURGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
+    /// Keeps at most `capacity` sessions.
+    pub fn new(capacity: usize) -> Self {
+        MemorySessionStore {
+            sessions: Arc::default(),
+            last_purge: Arc::default(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn sessions(&self) -> MutexGuard<'_, HashMap<Id, StoredSession>> {
+        self.sessions.lock().expect("session store lock")
+    }
+
     /// Number of stored sessions, including expired ones that were not removed yet.
     pub fn len(&self) -> usize {
-        self.sessions.lock().expect("session store lock").len()
+        self.sessions().len()
     }
 
     /// Whether no session is stored.
@@ -188,10 +214,8 @@ impl MemorySessionStore {
     /// Removes the expired sessions.
     pub fn purge(&self) {
         let now = time::OffsetDateTime::now_utc();
-        self.sessions
-            .lock()
-            .expect("session store lock")
-            .retain(|_, record| record.expiry_date > now);
+        self.sessions()
+            .retain(|_, session| session.record.expiry_date > now);
     }
 
     fn purge_when_due(&self) {
@@ -199,63 +223,87 @@ impl MemorySessionStore {
         if last_purge.is_some_and(|last| last.elapsed() < Self::PURGE_INTERVAL) {
             return;
         }
-        *last_purge = Some(std::time::Instant::now());
+        *last_purge = Some(Instant::now());
         drop(last_purge);
         self.purge();
+    }
+
+    /// Makes room for new sessions; a tenth at once, so that a flood does not pay for this on every request.
+    fn evict(&self, sessions: &mut HashMap<Id, StoredSession>) {
+        let count = (self.capacity / 10).max(1);
+        let mut candidates: Vec<(bool, Instant, Id)> = sessions
+            .iter()
+            .map(|(id, session)| (session.in_use, session.last_used, *id))
+            .collect();
+        let count = count.min(candidates.len());
+        if count < candidates.len() {
+            candidates
+                .select_nth_unstable_by_key(count, |(in_use, last_used, _)| (*in_use, *last_used));
+        }
+        for (_, _, id) in &candidates[..count] {
+            sessions.remove(id);
+        }
+        tracing::warn!(
+            "The limit of {} sessions (proxy.max-sessions) is reached, removed {count} unused ones",
+            self.capacity
+        );
     }
 }
 
 #[async_trait::async_trait]
 impl tower_sessions::SessionStore for MemorySessionStore {
-    async fn create(
-        &self,
-        record: &mut tower_sessions::session::Record,
-    ) -> tower_sessions::session_store::Result<()> {
+    async fn create(&self, record: &mut Record) -> tower_sessions::session_store::Result<()> {
         self.purge_when_due();
-        let mut sessions = self.sessions.lock().expect("session store lock");
-        while sessions.contains_key(&record.id) {
-            record.id = tower_sessions::session::Id::default();
+        let mut sessions = self.sessions();
+        if sessions.len() >= self.capacity {
+            self.evict(&mut sessions);
         }
-        sessions.insert(record.id, record.clone());
+        while sessions.contains_key(&record.id) {
+            record.id = Id::default();
+        }
+        // the session gets a new id when a user logs in, which must not make it look unused (without
+        // authentication every visitor has a user right away, which says nothing)
+        let logged_in = record
+            .data
+            .get(SESSION_KEY)
+            .and_then(|data| data.pointer("/user/id"))
+            .and_then(|id| id.as_str())
+            .is_some_and(|id| !id.starts_with(crate::auth::none::ANONYMOUS_PREFIX));
+        sessions.insert(
+            record.id,
+            StoredSession {
+                record: record.clone(),
+                in_use: logged_in,
+                last_used: Instant::now(),
+            },
+        );
         Ok(())
     }
 
-    async fn save(
-        &self,
-        record: &tower_sessions::session::Record,
-    ) -> tower_sessions::session_store::Result<()> {
+    async fn save(&self, record: &Record) -> tower_sessions::session_store::Result<()> {
         // only a session that still exists is updated: a request that loaded the session before the user
         // logged out must not bring it back when it finishes (new sessions use `create`)
-        if let Some(stored) = self
-            .sessions
-            .lock()
-            .expect("session store lock")
-            .get_mut(&record.id)
-        {
-            *stored = record.clone();
+        if let Some(stored) = self.sessions().get_mut(&record.id) {
+            stored.record = record.clone();
         }
         Ok(())
     }
 
-    async fn load(
-        &self,
-        id: &tower_sessions::session::Id,
-    ) -> tower_sessions::session_store::Result<Option<tower_sessions::session::Record>> {
+    async fn load(&self, id: &Id) -> tower_sessions::session_store::Result<Option<Record>> {
         let now = time::OffsetDateTime::now_utc();
         Ok(self
-            .sessions
-            .lock()
-            .expect("session store lock")
-            .get(id)
-            .filter(|record| record.expiry_date > now)
-            .cloned())
+            .sessions()
+            .get_mut(id)
+            .filter(|session| session.record.expiry_date > now)
+            .map(|session| {
+                session.in_use = true;
+                session.last_used = Instant::now();
+                session.record.clone()
+            }))
     }
 
-    async fn delete(
-        &self,
-        id: &tower_sessions::session::Id,
-    ) -> tower_sessions::session_store::Result<()> {
-        self.sessions.lock().expect("session store lock").remove(id);
+    async fn delete(&self, id: &Id) -> tower_sessions::session_store::Result<()> {
+        self.sessions().remove(id);
         Ok(())
     }
 }
@@ -266,10 +314,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_memory_store_removes_expired_sessions() {
-        use tower_sessions::session::{Id, Record};
         use tower_sessions::SessionStore;
 
-        let store = MemorySessionStore::default();
+        let store = MemorySessionStore::new(100);
         let record = |minutes: i64| Record {
             id: Id::default(),
             data: Default::default(),
@@ -292,6 +339,47 @@ mod tests {
         // a deleted session (logged out) is not brought back by a request that finishes later
         store.save(&active).await.unwrap();
         assert!(store.load(&active.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_sessions_does_not_push_out_the_visitors() {
+        use tower_sessions::SessionStore;
+
+        let store = MemorySessionStore::new(1000);
+        let record = || Record {
+            id: Id::default(),
+            data: Default::default(),
+            expiry_date: time::OffsetDateTime::now_utc() + time::Duration::minutes(30),
+        };
+        let mut visitors = Vec::new();
+        for _ in 0..200 {
+            let mut visitor = record();
+            store.create(&mut visitor).await.unwrap();
+            store.load(&visitor.id).await.unwrap();
+            visitors.push(visitor.id);
+        }
+        for _ in 0..20_000 {
+            store.create(&mut record()).await.unwrap();
+        }
+        assert!(store.len() <= 1000);
+        for id in &visitors {
+            assert!(
+                store.load(id).await.unwrap().is_some(),
+                "a visitor lost their session"
+            );
+        }
+
+        // a script that does send its cookies pushes out the ones that are not used, not the active ones
+        for index in 0..20_000 {
+            let mut session = record();
+            store.create(&mut session).await.unwrap();
+            store.load(&session.id).await.unwrap();
+            if index % 100 == 0 {
+                store.load(&visitors[0]).await.unwrap();
+            }
+        }
+        assert!(store.len() <= 1000);
+        assert!(store.load(&visitors[0]).await.unwrap().is_some());
     }
 
     #[test]

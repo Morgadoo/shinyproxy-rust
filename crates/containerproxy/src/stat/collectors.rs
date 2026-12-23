@@ -574,7 +574,7 @@ impl UsageStatsService {
         let service = self.clone();
         let mut receiver = events.subscribe();
         tokio::spawn(async move {
-            while let Ok(event) = receiver.recv().await {
+            while let Some(event) = crate::events::EventBus::next(&mut receiver).await {
                 if let Some(record) = UsageRecord::of(&event, crate::model::proxy::now_millis()) {
                     service.write(&record).await;
                 }

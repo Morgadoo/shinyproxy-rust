@@ -77,6 +77,7 @@ pub struct IssueReport {
 /// `POST /issue` — reports an issue.
 pub async fn report_issue(
     State(state): State<Arc<AppState>>,
+    axum::Extension(client): axum::Extension<super::protection::ClientAddress>,
     axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
     body: Option<Json<ReportIssueBody>>,
 ) -> Response {
@@ -105,6 +106,10 @@ pub async fn report_issue(
     else {
         return fail("Cannot report issue: no currentLocation provided");
     };
+    // every report is a mail, so nobody may send them by the thousands
+    if let Err(wait) = state.count_issue(client, &user) {
+        return super::protection::too_many_requests(wait);
+    }
 
     // when the report is about a running app, the app decides the recipient and subject
     let mut proxy = None;
@@ -125,12 +130,14 @@ pub async fn report_issue(
         Ok(()) => {
             match &proxy {
                 Some(proxy) => tracing::info!(
-                    "User reported an issue, location: {location} [proxyId: {}]",
+                    "User reported an issue, location: {} [proxyId: {}]",
+                    containerproxy::util::for_log(&location),
                     proxy.id
                 ),
                 None => tracing::info!(
-                    "[user={}] User reported an issue, location: {location}",
-                    user.id
+                    "[user={}] User reported an issue, location: {}",
+                    user.id,
+                    containerproxy::util::for_log(&location)
                 ),
             }
             success()

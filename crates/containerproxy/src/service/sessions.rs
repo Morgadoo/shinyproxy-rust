@@ -176,12 +176,14 @@ impl SessionService for MemorySessionService {
         users.sort();
         users.dedup();
         // a user who still uses another session (another browser) has not left
-        users.retain(|user_id| {
-            !self
+        if !users.is_empty() {
+            let active: HashSet<String> = self
                 .sessions
                 .iter()
-                .any(|entry| &entry.value().0 == user_id)
-        });
+                .map(|entry| entry.value().0.clone())
+                .collect();
+            users.retain(|user_id| !active.contains(user_id));
+        }
         users
     }
 

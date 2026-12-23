@@ -175,7 +175,7 @@ impl LogService {
         let service = self.clone();
         let mut receiver = events.subscribe();
         tokio::spawn(async move {
-            while let Ok(event) = receiver.recv().await {
+            while let Some(event) = crate::events::EventBus::next(&mut receiver).await {
                 match &event {
                     // only the leader collects the logs of a container (as in Java)
                     Event::ProxyStarted { proxy, .. } | Event::ProxyResumed { proxy }

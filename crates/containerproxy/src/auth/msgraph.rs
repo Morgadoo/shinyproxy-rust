@@ -158,7 +158,7 @@ impl MicrosoftGraphGroupFetcher {
             "{}/v1.0/{}/users/{object_id}/memberOf",
             self.api_url, self.tenant_id
         );
-        let response = match reqwest::Client::new()
+        let response = match crate::util::http_client()
             .get(&url)
             .bearer_auth(token)
             .send()
@@ -222,7 +222,7 @@ impl MicrosoftGraphGroupFetcher {
             ("client_id", self.client_id.clone()),
             ("scope", self.scopes.join(" ")),
         ];
-        let mut request = reqwest::Client::new().post(&self.token_url).form(&form);
+        let mut request = crate::util::http_client().post(&self.token_url).form(&form);
         if let Some(secret) = &self.client_secret {
             request = request.basic_auth(&self.client_id, Some(secret));
         }

@@ -25,6 +25,7 @@ containerproxy = { path = "crates/containerproxy" }
 # --- async runtime & http ---
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "process", "fs", "io-util", "sync"] }
 tokio-util = { version = "0.7", features = ["io"] }
+rlimit = "0.11"
 axum = { version = "0.8", features = ["macros", "query", "json", "form"] }
 axum-extra = { version = "0.10", features = ["cookie", "typed-header"] }
 hyper = { version = "1", features = ["http1", "server", "client"] }

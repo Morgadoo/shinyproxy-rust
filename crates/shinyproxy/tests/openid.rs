@@ -735,6 +735,21 @@ proxy:
         .expect("request");
     assert_eq!(response.status(), 410);
 
+    // a token the provider issued for something else may have no audience at all
+    let token = provider.issue_token(serde_json::json!({
+        "sub": "api-client",
+        "groups": ["admins"],
+        "exp": now_plus(600),
+    }));
+    let response = client
+        .get(instance.url("/api/proxyspec"))
+        .header("accept", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), 410, "the audience is required");
+
     // and a token without the username claim
     let token = provider.issue_token(serde_json::json!({
         "aud": "shinyproxy-client",

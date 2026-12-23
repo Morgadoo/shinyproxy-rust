@@ -32,6 +32,7 @@ use axum::routing::{any, get, post};
 use axum::{Form, Router};
 use containerproxy::auth::{AuthError, AuthenticatedUser, LoginForm};
 use containerproxy::spec::SpecProvider;
+use containerproxy::util::for_log;
 use containerproxy::web::security::{found, is_admin_path, is_public_path, no_cache_headers};
 use containerproxy::web::session::SessionData;
 use containerproxy::web::{assets, session};
@@ -39,6 +40,7 @@ use minijinja::Value as TemplateValue;
 use tower_sessions::Session;
 
 use super::model::{prepare_model, Page};
+use super::protection::{read_own_bodies, too_many_requests, ClientAddress};
 use super::state::AppState;
 
 /// Builds the router of the ShinyProxy user interface.
@@ -169,6 +171,10 @@ pub fn router(state: Arc<AppState>) -> Router {
 
     routes
         .fallback(not_found)
+        .layer(axum::middleware::from_fn_with_state(
+            context.clone(),
+            read_own_bodies,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             authorize,
@@ -335,10 +341,21 @@ async fn authorize(
     // HTTP Basic (`http.httpBasic(...)` of `WebSecurityConfig`): API clients of the backends with a login
     // form send their credentials with every request; like Spring Security 6 the result is kept for this
     // request only, not in the session
-    if data.user.is_none() && state.auth.uses_login_form() {
+    // (not on the public paths, which need no user: checking a password is expensive)
+    let client = state.client_address(&request);
+    request.extensions_mut().insert(client);
+    if data.user.is_none()
+        && state.auth.uses_login_form()
+        && !is_public_path(&path, &state.identifiers.instance_id)
+    {
         if let Some(credentials) = containerproxy::auth::basic_credentials(request.headers()) {
+            let attempt = match state.logins.attempt(client, &credentials.username) {
+                Ok(attempt) => attempt,
+                Err(wait) => return too_many_requests(wait),
+            };
             match state.auth.authenticate_async(&credentials).await {
                 Ok(user) => {
+                    attempt.succeeded();
                     tracing::debug!("Request authenticated with HTTP Basic [user: {}]", user.id);
                     data.user = Some(user);
                     credentials_in_header = true;
@@ -346,7 +363,7 @@ async fn authorize(
                 Err(error) => {
                     tracing::info!(
                         "Authentication failure [user: {}] [error: {error}]",
-                        credentials.username
+                        for_log(&credentials.username)
                     );
                     state.proxies.events().publish(
                         containerproxy::events::Event::AuthenticationFailed {
@@ -681,6 +698,9 @@ async fn login_page(
 
     let error = match query.get("error").map(String::as_str) {
         Some("expired") => Some("Your session has expired, please try again".to_string()),
+        Some("throttled") => {
+            Some("Too many failed attempts, please try again in a few minutes".to_string())
+        }
         Some(_) => Some("Invalid user name or password".to_string()),
         None => None,
     };
@@ -718,7 +738,9 @@ async fn login_page(
 /// Handles the login form (Spring's `formLogin`).
 async fn login_submit(
     State(state): State<Arc<AppState>>,
+    axum::Extension(client): axum::Extension<ClientAddress>,
     session: Session,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let context_path = state.context_path_with_slash();
@@ -735,8 +757,22 @@ async fn login_submit(
         password: form.get("password").cloned().unwrap_or_default(),
     };
 
+    let attempt = match state.logins.attempt(client, &credentials.username) {
+        Ok(attempt) => attempt,
+        Err(wait) => {
+            tracing::warn!(
+                "Too many failed logins [user: {}] [client: {client:?}]",
+                for_log(&credentials.username)
+            );
+            if accepts_html(&headers) {
+                return found(&format!("{context_path}login?error=throttled"));
+            }
+            return too_many_requests(wait);
+        }
+    };
     match state.auth.authenticate_async(&credentials).await {
         Ok(user) => {
+            attempt.succeeded();
             tracing::info!("User logged in [user: {}]", user.id);
             state
                 .proxies
@@ -765,7 +801,7 @@ async fn login_submit(
         Err(error) => {
             tracing::info!(
                 "Authentication failure [user: {}] [error: {error}]",
-                credentials.username
+                for_log(&credentials.username)
             );
             state
                 .proxies
@@ -798,7 +834,15 @@ async fn logout(State(state): State<Arc<AppState>>, session: Session) -> Respons
     let mut data = data;
     let logged_out = data.user.take();
     data.user_initiated_logout = true;
-    state.sessions.forget(&session::session_id(&session));
+    let session_id = session::session_id(&session);
+    state.sessions.forget(&session_id);
+    // the WebSockets this browser opened end with its session, also those of apps that keep running
+    state
+        .proxies
+        .tunnels()
+        .end(&containerproxy::dataplane::tunnels::Owner::Session(
+            session_id,
+        ));
     data.store(&session).await;
     let _ = session.flush().await;
 

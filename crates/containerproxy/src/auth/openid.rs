@@ -197,7 +197,7 @@ impl OpenIdAuthenticationBackend {
             form.push(("code_verifier", verifier.to_string()));
         }
 
-        let client = reqwest::Client::new();
+        let client = crate::util::http_client();
         let mut request = client.post(&self.token_url).form(&form);
         // the client secret is sent with basic authentication, as Spring's default does
         if let Some(secret) = &self.client_secret {
@@ -227,7 +227,7 @@ impl OpenIdAuthenticationBackend {
             ("client_id", self.client_id.clone()),
         ];
 
-        let client = reqwest::Client::new();
+        let client = crate::util::http_client();
         let mut request = client.post(&self.token_url).form(&form);
         if let Some(secret) = &self.client_secret {
             request = request.basic_auth(&self.client_id, Some(secret));
@@ -314,6 +314,7 @@ impl OpenIdAuthenticationBackend {
 
         let mut validation = jsonwebtoken::Validation::new(algorithm);
         validation.set_audience(std::slice::from_ref(&self.client_id));
+        validation.set_required_spec_claims(&["exp", "aud"]);
         let token = jsonwebtoken::decode::<BTreeMap<String, serde_json::Value>>(
             id_token,
             &decoding_key,
@@ -331,7 +332,7 @@ impl OpenIdAuthenticationBackend {
         let Some(url) = &self.userinfo_url else {
             return Ok(BTreeMap::new());
         };
-        let response = reqwest::Client::new()
+        let response = crate::util::http_client()
             .get(url)
             .bearer_auth(access_token)
             .send()
@@ -356,6 +357,13 @@ impl OpenIdAuthenticationBackend {
         id_claims: &BTreeMap<String, serde_json::Value>,
         userinfo_claims: &BTreeMap<String, serde_json::Value>,
     ) -> Result<AuthenticatedUser, AuthError> {
+        // the user info has to be about the user of the id token (OpenID Connect Core 5.3.2)
+        let subject = userinfo_claims.get("sub");
+        if subject.is_some() && subject != id_claims.get("sub") {
+            return Err(AuthError::Backend(
+                "the user info is about another user than the id token".to_string(),
+            ));
+        }
         let mut attributes: BTreeMap<String, serde_json::Value> = id_claims.clone();
         for (name, value) in userinfo_claims {
             attributes.insert(name.clone(), value.clone());

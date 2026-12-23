@@ -45,6 +45,7 @@ pub fn build(state: Arc<AppState>) -> Router {
             .unwrap_or(time::Duration::minutes(30)),
     );
 
+    let max_sessions = state.settings.proxy.max_sessions();
     let router = match state.session_store.clone() {
         Some(store) => {
             let session_layer = SessionManagerLayer::new(store)
@@ -57,13 +58,14 @@ pub fn build(state: Arc<AppState>) -> Router {
             super::router::router(state).layer(session_layer)
         }
         None => {
-            let session_layer = SessionManagerLayer::new(session::MemorySessionStore::default())
-                .with_name(cookie_name)
-                .with_path(context_path)
-                .with_http_only(true)
-                .with_secure(secure_cookies)
-                .with_same_site(same_site)
-                .with_expiry(expiry);
+            let session_layer =
+                SessionManagerLayer::new(session::MemorySessionStore::new(max_sessions))
+                    .with_name(cookie_name)
+                    .with_path(context_path)
+                    .with_http_only(true)
+                    .with_secure(secure_cookies)
+                    .with_same_site(same_site)
+                    .with_expiry(expiry);
             super::router::router(state).layer(session_layer)
         }
     };
@@ -134,6 +136,30 @@ pub fn with_actuator(app: Router, state: Arc<AppState>) -> Router {
 /// sit idle before the next request (hyper's default, which only applies when a timer is configured).
 pub const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Waits for the first bytes of a connection, at most [`HEADER_READ_TIMEOUT`].
+///
+/// hyper reads them to find out whether the client speaks HTTP/1 or HTTP/2, and its time-outs only start after
+/// that. A client that connects and says nothing (or only the start of the HTTP/2 preface) would stay forever.
+async fn speaks_http(stream: &tokio::net::TcpStream) -> bool {
+    const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let first_bytes = async {
+        let mut start = [0u8; HTTP2_PREFACE.len()];
+        loop {
+            match stream.peek(&mut start).await {
+                Ok(0) | Err(_) => return false,
+                Ok(read) if read == start.len() || !HTTP2_PREFACE.starts_with(&start[..read]) => {
+                    return true;
+                }
+                // the rest of the preface is still on its way
+                Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        }
+    };
+    tokio::time::timeout(HEADER_READ_TIMEOUT, first_bytes)
+        .await
+        .unwrap_or(false)
+}
+
 /// Serves `router` on `listener` until `shutdown` completes, then waits for the open connections.
 ///
 /// This is `axum::serve` with one difference: the connections get a timer, so that hyper enforces
@@ -158,9 +184,9 @@ pub async fn serve(
     let (close_tx, close_rx) = tokio::sync::watch::channel(());
 
     loop {
-        let stream = tokio::select! {
+        let (stream, peer) = tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
+                Ok(accepted) => accepted,
                 Err(error) => {
                     // e.g. too many open files: back off instead of spinning
                     tracing::debug!("cannot accept a connection: {error}");
@@ -171,10 +197,21 @@ pub async fn serve(
             _ = signal_tx.closed() => break,
         };
 
-        let service = TowerToHyperService::new(router.clone());
+        // the handlers need to know who they talk to (see `protection::ClientAddress`)
+        let peer = super::protection::PeerAddress(peer);
+        let service = TowerToHyperService::new(tower::ServiceExt::map_request(
+            router.clone(),
+            move |mut request: axum::http::Request<hyper::body::Incoming>| {
+                request.extensions_mut().insert(peer);
+                request.map(axum::body::Body::new)
+            },
+        ));
         let signal_tx = signal_tx.clone();
         let close_rx = close_rx.clone();
         tokio::spawn(async move {
+            if !speaks_http(&stream).await {
+                return;
+            }
             let mut builder = Builder::new(TokioExecutor::new());
             builder
                 .http1()
@@ -183,6 +220,9 @@ pub async fn serve(
             builder
                 .http2()
                 .timer(TokioTimer::new())
+                // a client that does not answer the pings is gone
+                .keep_alive_interval(HEADER_READ_TIMEOUT)
+                .keep_alive_timeout(HEADER_READ_TIMEOUT)
                 .enable_connect_protocol();
             let mut connection = std::pin::pin!(
                 builder.serve_connection_with_upgrades(TokioIo::new(stream), service)

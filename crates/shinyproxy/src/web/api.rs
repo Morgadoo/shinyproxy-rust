@@ -204,7 +204,6 @@ pub async fn change_proxy_status(
             let state_for_stop = state.clone();
             let proxy_to_stop = proxy.clone();
             tokio::spawn(async move {
-                state_for_stop.router.remove_mappings(&proxy_to_stop.id);
                 if let Err(error) = state_for_stop
                     .proxies
                     .stop_proxy(&proxy_to_stop, ProxyStopReason::ByUser)
@@ -229,7 +228,6 @@ pub async fn change_proxy_status(
             let state_for_pause = state.clone();
             let proxy_to_pause = proxy.clone();
             tokio::spawn(async move {
-                state_for_pause.router.remove_mappings(&proxy_to_pause.id);
                 if let Err(error) = state_for_pause.proxies.pause_proxy(&proxy_to_pause).await {
                     tracing::warn!("cannot pause proxy {}: {error}", proxy_to_pause.id);
                 }
@@ -271,7 +269,7 @@ pub async fn change_proxy_status(
                     .resume_proxy(&resuming, &spec)
                     .await
                 {
-                    Ok(resumed) => state_for_resume.router.add_mappings(&resumed),
+                    Ok(_) => {}
                     Err(error) => {
                         tracing::warn!("cannot resume proxy {}: {error}", resuming.id)
                     }
@@ -331,8 +329,22 @@ pub async fn change_proxy_user_id(
         .runtime_value(&crate::runtime_values::APP_INSTANCE)
         .unwrap_or_else(|| crate::runtime_values::DEFAULT_INSTANCE.to_string());
     let instance = crate::runtime_values::instance_display_name(&instance).to_string();
-    let mut new_instance = format!("{}-{instance}", proxy.user_id.clone().unwrap_or_default());
-    new_instance.truncate(64);
+    // (the name of a user can have characters that are not allowed in an instance name, which is part of a URL)
+    let new_instance: String = format!(
+        "{}-{instance}",
+        proxy.user_id.as_deref().unwrap_or_default()
+    )
+    .chars()
+    .map(|character| match character {
+        character
+            if crate::web::apps::is_valid_instance_name(character.encode_utf8(&mut [0; 4])) =>
+        {
+            character
+        }
+        _ => '-',
+    })
+    .take(64)
+    .collect();
 
     let mut transferred = proxy.clone();
     transferred.user_id = Some(new_user_id);
