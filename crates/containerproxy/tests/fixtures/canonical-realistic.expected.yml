@@ -1,0 +1,30 @@
+---
+proxy:
+  hide-navbar: "yes"
+  landing-page: "~"
+  specs:
+  - container-cmd:
+    - "R"
+    - "-e"
+    - "shinyproxy::run_01_hello()"
+    container-env:
+      GREETING: "#{groups.contains('SCIENTISTS') ? 'Welcome, scientist ' + proxy.userId\
+        \ : 'Welcome ' + proxy.userId + ', enjoy your day'}"
+      MASK: "0x1F"
+      MODE: "0755"
+      RATIO: ".5"
+      ZIP: "01234"
+    container-memory-limit: 2.5
+    description: "Application which demonstrates the basics of a Shiny app, with a\
+      \ description that is long enough to be folded by the YAML writer of the Java\
+      \ implementation"
+    display-name: "Hello Application"
+    id: "01_hello"
+  - <<: "base"
+    id: "02_other"
+    kubernetes-pod-patches: "- op: add\n  path: /spec/volumes\n  value:\n    - name:\
+      \ data\n"
+    notes: "folded text that continues on the next line\nand has a second paragraph\
+      \ → ünïcode 😀 and enough words to get past column eighty here\n"
+  template-path: null
+  title: "Data Science Apps of the Statistics Department"

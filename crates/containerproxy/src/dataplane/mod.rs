@@ -22,7 +22,7 @@
 //! The data plane: proxying requests to the apps.
 //!
 //! In the Java implementation this is Undertow's `ProxyHandler` behind a `PathHandler` that Spring
-//! dispatches into (`ProxyMappingManager`). Here the request handlers call [`ProxyRouter::forward`]
+//! dispatches into (`ProxyMappingManager`). Here the request handlers use [`resolve`] and [`http::forward`]
 //! directly, which removes the need for the internal `/proxy_endpoint` paths and the 403 guard that
 //! protects them.
 //!
@@ -38,9 +38,8 @@
 pub mod cache_headers;
 pub mod http;
 pub mod inject;
+pub mod tunnels;
 pub mod ws;
-
-use std::collections::BTreeMap;
 
 /// Marker put in the extensions of a response that came from an app.
 ///
@@ -48,98 +47,34 @@ use std::collections::BTreeMap;
 /// the headers the app chose (and whatever `proxy.default-cache-headers-mode` adds).
 #[derive(Debug, Clone, Copy)]
 pub struct AppAnswer;
-use std::sync::Arc;
 
-use dashmap::DashMap;
-
-use crate::model::proxy::Proxy;
+use crate::model::proxy::{Proxy, ProxyStatus};
 
 pub use http::{ForwardError, ForwardOptions};
 
-/// Keeps track of where a proxy points to.
-#[derive(Debug, Default)]
-pub struct ProxyRouter {
-    /// Proxy id to its targets (mapping name, `""` for the default mapping).
-    targets: DashMap<String, BTreeMap<String, String>>,
-}
-
-impl ProxyRouter {
-    /// An empty router.
-    pub fn new() -> Self {
-        ProxyRouter::default()
+/// Resolves the target of a request.
+///
+/// The sub path may start with the name of a port mapping, in which case the request goes to that mapping and
+/// the name is removed from the path; otherwise the default mapping is used.
+///
+/// Only an app that is up has a target. In every other state its host port may belong to the container of
+/// somebody else already: the port of a stopped app is given to the next one that starts.
+pub fn resolve(proxy: &Proxy, sub_path: &str) -> Option<ResolvedTarget> {
+    if proxy.status != ProxyStatus::Up {
+        return None;
     }
-
-    /// Registers the targets of a proxy (`ProxyMappingManager.addMappings`).
-    pub fn add_mappings(&self, proxy: &Proxy) {
-        if proxy.targets.is_empty() {
-            return;
-        }
-        self.targets.insert(proxy.id.clone(), proxy.targets.clone());
-    }
-
-    /// Removes the targets of a proxy (`ProxyMappingManager.removeMappings`).
-    pub fn remove_mappings(&self, proxy_id: &str) {
-        self.targets.remove(proxy_id);
-    }
-
-    /// The targets of a proxy.
-    pub fn targets(&self, proxy_id: &str) -> Option<BTreeMap<String, String>> {
-        self.targets
-            .get(proxy_id)
-            .map(|entry| entry.value().clone())
-    }
-
-    /// Number of proxies with registered targets.
-    pub fn len(&self) -> usize {
-        self.targets.len()
-    }
-
-    /// Whether no proxy has registered targets.
-    pub fn is_empty(&self) -> bool {
-        self.targets.is_empty()
-    }
-
-    /// Resolves the target of a request.
-    ///
-    /// The sub path may start with the name of a port mapping, in which case the request goes to that
-    /// mapping and the name is removed from the path; otherwise the default mapping is used.
-    pub fn resolve<'a>(&self, proxy: &'a Proxy, sub_path: &'a str) -> Option<ResolvedTarget> {
-        // the registered mappings are read under the guard, so this runs without copying the map
-        // (it is called on every request an app receives)
-        match self.targets.get(&proxy.id) {
-            Some(entry) => ProxyRouter::resolve_in(entry.value(), sub_path),
-            None => ProxyRouter::resolve_in(&proxy.targets, sub_path),
-        }
-    }
-
-    /// Resolves a sub path against a set of targets.
-    fn resolve_in(targets: &BTreeMap<String, String>, sub_path: &str) -> Option<ResolvedTarget> {
-        if targets.is_empty() {
-            return None;
-        }
-
-        let trimmed = sub_path.trim_start_matches('/');
-        let (mapping, rest) = match trimmed.split_once('/') {
-            Some((first, rest)) if targets.contains_key(first) => {
-                (first.to_string(), rest.to_string())
-            }
-            _ => {
-                // the whole sub path may be a mapping without a trailing slash
-                if !trimmed.is_empty() && targets.contains_key(trimmed) {
-                    (trimmed.to_string(), String::new())
-                } else {
-                    (String::new(), trimmed.to_string())
-                }
-            }
-        };
-
-        let target = targets.get(&mapping)?.clone();
-        Some(ResolvedTarget {
-            target,
-            mapping,
-            path: rest,
-        })
-    }
+    let trimmed = sub_path.trim_start_matches('/');
+    let (mapping, rest) = match trimmed.split_once('/') {
+        Some((first, rest)) if proxy.targets.contains_key(first) => (first, rest),
+        // the whole sub path may be a mapping without a trailing slash
+        _ if proxy.targets.contains_key(trimmed) => (trimmed, ""),
+        _ => ("", trimmed),
+    };
+    Some(ResolvedTarget {
+        target: proxy.targets.get(mapping)?.clone(),
+        mapping: mapping.to_string(),
+        path: rest.to_string(),
+    })
 }
 
 /// The target a request is proxied to.
@@ -167,13 +102,9 @@ impl ResolvedTarget {
     }
 }
 
-/// Shared handle to the router.
-pub type SharedProxyRouter = Arc<ProxyRouter>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::proxy::ProxyStatus;
 
     fn proxy_with_targets(targets: &[(&str, &str)]) -> Proxy {
         let mut proxy = Proxy::new("proxy-1", ProxyStatus::Up);
@@ -186,40 +117,15 @@ mod tests {
     }
 
     #[test]
-    fn registers_and_removes_mappings() {
-        let router = ProxyRouter::new();
-        let proxy = proxy_with_targets(&[("", "http://127.0.0.1:20000")]);
-        assert!(router.is_empty());
-
-        router.add_mappings(&proxy);
-        assert_eq!(router.len(), 1);
-        assert_eq!(
-            router
-                .targets("proxy-1")
-                .and_then(|targets| targets.get("").cloned()),
-            Some("http://127.0.0.1:20000".to_string())
-        );
-
-        router.remove_mappings("proxy-1");
-        assert!(router.is_empty());
-
-        // proxies without targets are not registered
-        router.add_mappings(&Proxy::new("empty", ProxyStatus::New));
-        assert!(router.is_empty());
-    }
-
-    #[test]
     fn resolves_the_default_mapping() {
-        let router = ProxyRouter::new();
         let proxy = proxy_with_targets(&[("", "http://127.0.0.1:20000")]);
-        router.add_mappings(&proxy);
 
-        let resolved = router.resolve(&proxy, "/").expect("resolved");
+        let resolved = resolve(&proxy, "/").expect("resolved");
         assert_eq!(resolved.mapping, "");
         assert_eq!(resolved.path, "");
         assert_eq!(resolved.url(None), "http://127.0.0.1:20000/");
 
-        let resolved = router.resolve(&proxy, "sub/page").expect("resolved");
+        let resolved = resolve(&proxy, "sub/page").expect("resolved");
         assert_eq!(resolved.path, "sub/page");
         assert_eq!(
             resolved.url(Some("a=1&b=2")),
@@ -229,40 +135,43 @@ mod tests {
 
     #[test]
     fn resolves_named_mappings() {
-        let router = ProxyRouter::new();
         let proxy = proxy_with_targets(&[
             ("", "http://127.0.0.1:20000"),
             ("dashboard", "http://127.0.0.1:20001/dash"),
         ]);
-        router.add_mappings(&proxy);
 
-        let resolved = router.resolve(&proxy, "dashboard/panel").expect("resolved");
+        let resolved = resolve(&proxy, "dashboard/panel").expect("resolved");
         assert_eq!(resolved.mapping, "dashboard");
         assert_eq!(resolved.path, "panel");
         assert_eq!(resolved.url(None), "http://127.0.0.1:20001/dash/panel");
 
         // the mapping without a trailing slash
-        let resolved = router.resolve(&proxy, "dashboard").expect("resolved");
+        let resolved = resolve(&proxy, "dashboard").expect("resolved");
         assert_eq!(resolved.mapping, "dashboard");
         assert_eq!(resolved.path, "");
 
         // unknown first segment goes to the app itself
-        let resolved = router.resolve(&proxy, "dashboards/x").expect("resolved");
+        let resolved = resolve(&proxy, "dashboards/x").expect("resolved");
         assert_eq!(resolved.mapping, "");
         assert_eq!(resolved.path, "dashboards/x");
     }
 
     #[test]
-    fn falls_back_to_the_targets_of_the_proxy() {
-        // a proxy that was not registered (e.g. right after app recovery) still resolves
-        let router = ProxyRouter::new();
-        let proxy = proxy_with_targets(&[("", "http://127.0.0.1:20000")]);
-        let resolved = router.resolve(&proxy, "/page").expect("resolved");
-        assert_eq!(resolved.url(None), "http://127.0.0.1:20000/page");
-
-        assert!(router
-            .resolve(&Proxy::new("no-targets", ProxyStatus::New), "/")
-            .is_none());
+    fn only_an_app_that_is_up_has_a_target() {
+        let mut proxy = proxy_with_targets(&[("", "http://127.0.0.1:20000")]);
+        assert!(resolve(&proxy, "/page").is_some());
+        for status in [
+            ProxyStatus::New,
+            ProxyStatus::Pausing,
+            ProxyStatus::Paused,
+            ProxyStatus::Resuming,
+            ProxyStatus::Stopping,
+            ProxyStatus::Stopped,
+        ] {
+            proxy.status = status;
+            assert!(resolve(&proxy, "/page").is_none(), "{status}");
+        }
+        assert!(resolve(&Proxy::new("no-targets", ProxyStatus::Up), "/").is_none());
     }
 }
 

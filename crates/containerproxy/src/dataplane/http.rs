@@ -136,13 +136,18 @@ pub async fn forward(
     }
 
     // Requests without a body can be retried on connection failures, like Undertow's ProxyHandler
-    // (max 2 retries). Requests with a body cannot: the body is streamed and consumed once.
-    let retries =
-        if parts.method == axum::http::Method::GET || parts.method == axum::http::Method::HEAD {
-            2
-        } else {
-            0
-        };
+    // (max 2 retries). Requests with a body cannot: the body is streamed and consumed once. A GET can have
+    // one too; sending it again without the body but with its `Content-Length` would make the app read the
+    // next request on the connection (which may be of another user) as the missing body.
+    let retries = if matches!(
+        parts.method,
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) && hyper::body::Body::is_end_stream(&body)
+    {
+        2
+    } else {
+        0
+    };
 
     let mut body = Some(body);
     let mut attempt = 0;
@@ -183,14 +188,17 @@ pub async fn forward(
 
 /// Copies the headers of a request/response, dropping the hop-by-hop ones.
 ///
-/// `Connection: upgrade` and `Upgrade` are kept for a handshake, because otherwise the WebSocket handshake
-/// of an app would never reach it; on a normal request they are dropped, so a client cannot smuggle them
-/// into the app.
+/// `Connection: upgrade` and `Upgrade` are kept for the handshake of a WebSocket, because it would never reach
+/// the app otherwise. They are dropped on any other request: after an upgrade to `h2c` a client could send
+/// requests to the app that ShinyProxy does not see, with an `X-SP-UserId` of its choice.
 pub fn filter_headers(headers: &HeaderMap) -> HeaderMap {
     let upgrading = headers
         .get(axum::http::header::CONNECTION)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.to_ascii_lowercase().contains("upgrade"));
+        .is_some_and(|value| value.to_ascii_lowercase().contains("upgrade"))
+        && headers
+            .get(axum::http::header::UPGRADE)
+            .is_none_or(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"));
 
     let mut result = HeaderMap::with_capacity(headers.len());
     for (name, value) in headers {

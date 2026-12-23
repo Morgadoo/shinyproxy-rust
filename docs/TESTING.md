@@ -40,6 +40,11 @@ SP_TEST_DOCKER=1 cargo test -p shinyproxy --test docker -- --test-threads=1
 Covers the container create request (labels, environment, published ports), HTTP and WebSocket proxying to a
 real container, stop and cleanup, pause/resume and app recovery after a restart.
 
+### Abuse
+
+`crates/shinyproxy/tests/abuse.rs` has the attacks on a public server. The one that waits for the 30 second
+time-outs is ignored by default: `cargo test -p shinyproxy --test abuse -- --ignored`.
+
 ### Kubernetes
 
 ```sh
@@ -82,8 +87,8 @@ endpoint, a token endpoint with the refresh grant), so the whole flow is tested 
 
 ## Parity with the Java implementation, checked by `cargo test`
 
-`crates/shinyproxy/tests/fixtures/parity/java-3.2.4.json` holds the answers the Java ShinyProxy 3.2.4 gave to
-42 scenarios (the pages, the API, the proxy paths, the operational endpoints and the assets, asked as an
+`crates/shinyproxy/tests/fixtures/parity/java-3.2.6.json` holds the answers the Java ShinyProxy 3.2.6 gave to
+71 scenarios (the pages, the API, the proxy paths, the operational endpoints and the assets, asked as an
 anonymous visitor, as a user and as an administrator). `cargo test -p shinyproxy --test parity` replays those
 scenarios against this implementation, normalises both sides the same way (ids, timestamps, hosts and cookies
 are replaced; JSON keys are sorted; HTML is reduced to its markers) and fails on any difference that is not
@@ -94,8 +99,8 @@ Re-record the fixture when a scenario is added or when the normalisation changes
 
 ```sh
 cargo run -p shinyproxy --example record-parity -- --write-config /tmp/parity.yml
-java -jar shinyproxy-3.2.4-exec.jar --spring.config.location=/tmp/parity.yml &
-cargo run -p shinyproxy --example record-parity --     --base-url http://127.0.0.1:8091 --implementation "Java ShinyProxy 3.2.4"     --out crates/shinyproxy/tests/fixtures/parity/java-3.2.4.json
+java -jar shinyproxy-3.2.6.jar --spring.config.location=/tmp/parity.yml &
+cargo run -p shinyproxy --example record-parity --     --base-url http://127.0.0.1:8091 --implementation "Java ShinyProxy 3.2.6"     --out crates/shinyproxy/tests/fixtures/parity/java-3.2.6.json
 ```
 
 `scripts/cross-validate.sh` does the same thing for the scenarios that need a *running app* (containers,
@@ -109,7 +114,7 @@ Two levels:
 ```sh
 # end to end, this implementation against the Java one, on the same machine
 ./scripts/build-test-image.sh
-./scripts/benchmark.sh /path/to/shinyproxy-3.2.4-exec.jar   # writes docs/generated/benchmark.md
+./scripts/benchmark.sh /path/to/shinyproxy-3.2.6.jar   # writes docs/generated/benchmark.md
 
 # micro-benchmarks of the hot paths of this implementation (criterion)
 cargo bench -p spel --bench expressions
@@ -135,7 +140,7 @@ the server and its startup time, and it fails when the server panicked.
 ```sh
 ./scripts/build-test-image.sh
 ./scripts/load-test.sh                    # this implementation
-./scripts/load-test.sh /path/to/shinyproxy-3.2.4-exec.jar   # the Java one, for comparison
+./scripts/load-test.sh /path/to/shinyproxy-3.2.6.jar   # the Java one, for comparison
 SP_LOAD_SECONDS=1800 SP_LOAD_WEBSOCKETS=200 ./scripts/load-test.sh   # the soak run
 ```
 

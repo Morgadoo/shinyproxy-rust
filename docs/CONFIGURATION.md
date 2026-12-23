@@ -1,6 +1,6 @@
 # Configuration reference
 
-ShinyProxy (Rust) reads the same `application.yml` as the Java implementation (version 3.2.4). This page lists every property that is understood, its shape and whether the behaviour behind it is already implemented in this rewrite.
+ShinyProxy (Rust) reads the same `application.yml` as the Java implementation (version 3.2.6). This page lists every property that is understood, its shape and whether the behaviour behind it is already implemented in this rewrite.
 
 *This file is generated:* run
 
@@ -135,6 +135,9 @@ Property names are matched leniently: `port-range-start`, `portRangeStart` and `
 | `proxy.logo-style` | value | supported |
 | `proxy.logo-url` | value | supported |
 | `proxy.logo-width` | value | supported |
+| `proxy.max-app-starts-per-minute` | value | supported |
+| `proxy.max-failed-logins` | value | supported |
+| `proxy.max-sessions` | value | supported |
 | `proxy.max-total-instances` | value | supported |
 | `proxy.monitoring.grafana-url` | value | supported |
 | `proxy.ms-graph.api-url` | value | supported |
@@ -336,6 +339,7 @@ Property names are matched leniently: `port-range-start`, `portRangeStart` and `
 | `proxy.webservice.authentication-request-body` | value | supported |
 | `proxy.webservice.authentication-url` | value | supported |
 | `proxy.webservice.groups-expression` | value | supported |
+| `server.forward-headers-strategy` | value | supported |
 | `server.frame-options` | value | supported |
 | `server.secure-cookies` | value | supported |
 | `server.servlet.context-path` | value | supported |
@@ -359,6 +363,8 @@ Property names are matched leniently: `port-range-start`, `portRangeStart` and `
 | `spring.mail.username` | value | supported |
 | `spring.profiles.active` | value | supported |
 | `spring.servlet.multipart.enabled` | value | unsupported: bodies are never buffered |
+| `spring.session.data.redis.flush-mode` | value | unsupported: Spring Session specific; sessions are written immediately |
+| `spring.session.data.redis.repository-type` | value | unsupported: Spring Session specific; there is one Redis session store |
 | `spring.session.redis.flush-mode` | value | unsupported: Spring Session specific; sessions are written immediately |
 | `spring.session.redis.repository-type` | value | unsupported: Spring Session specific; there is one Redis session store |
 | `spring.session.store-type` | value | supported |

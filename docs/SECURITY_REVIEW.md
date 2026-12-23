@@ -1,4 +1,56 @@
-# Security review and feature parity (October 2026)
+# Security review and feature parity
+
+There were two reviews: the second one (December 2026) looked at a server that anybody on the internet can reach, the
+first one (October 2026) at everything else. How to run such a server is in [HARDENING.md](HARDENING.md).
+
+# Second review: a public server (December 2026)
+
+Two independent reviews of the code, and live attacks on a running server. Each finding was confirmed in the code
+before it was fixed; the ones marked with ⚔ were also carried out against the old version.
+
+| # | Severity | Finding | Fix |
+| --- | --- | --- | --- |
+| 1 | **Critical** ⚔ | **Pausing an app could give its owner the app of another user.** (Docker backends.) A paused app kept its target while its host port went to the next app that started. When resuming failed because the port was taken, the app stayed in `Resuming`, which counted as available, so `/app_proxy/{own id}/` showed the app of the other user. | Only an app that is `Up` gets requests, a paused app keeps its ports, and an app that cannot be resumed is stopped. Tests: `an_app_that_is_not_up_never_gets_a_request`, `apps_can_be_paused_and_resumed`. |
+| 2 | **High** ⚔ | **One client could use up the memory.** 160 000 requests without a cookie (4 seconds) added 558 MB of sessions; they were only removed after 30 minutes. | `proxy.max-sessions`; unused sessions go first. |
+| 3 | **High** ⚔ | **Passwords could be guessed without a limit**: 6 000 attempts per second with plain text passwords. With bcrypt, 64 connections kept all cores busy, also through HTTP Basic on public files. | `proxy.max-failed-logins`, hashes on half of the cores at most, no HTTP Basic on public paths. |
+| 4 | **High** | **Bearer tokens without an audience were accepted.** The library only compares an audience that exists, so a token the identity provider issued for any other application was a login. | The audience is required, also for id tokens. |
+| 5 | **High** | **A burst of events ended its subscribers for good.** 1 024 failed logins at the wrong moment stopped the statistics, the metrics, the collection of logs, and the return of seats of pre-initialized apps, until a restart. | Subscribers go on after a gap, and seats have a queue of their own. |
+| 6 | **High** ⚔ | **Connections could be held forever**: by sending nothing at all, half of the HTTP/2 preface, or a body that never comes. (The fix of finding 6 of the first review only covered headers.) | 30 seconds for each of them. |
+| 7 | **High** with shared containers | **A `GET` with a body was sent again without the body**, but with its `Content-Length`. The app then reads the next request on that connection, which can be of another user, as the body. | Only requests without a body are repeated. |
+| 8 | **Medium** | **Seats were lost** when a user stopped an app that was waiting for one, until no seat was left. | The seat is given back, and nobody waits for a stopped app. |
+| 9 | **Medium** | **Starting and stopping in a loop went past `max-instances`**: a stopped app disappeared at once while its container was still being created. `max-total-instances` could be exceeded by parallel starts. | A stopped start counts until it ended, and the check and the creation are one step. |
+| 10 | **Medium** | **WebSockets outlived the access to the app**: after a logout, after the app was stopped, and in a shared container into the time of the next user. A tunnel also stayed when the browser was gone and the app did not close its side. | They end with the app and the session, and five seconds after one side closed. |
+| 11 | **Medium** | An app could install a service worker for the whole origin (`Service-Worker-Allowed: /`), including the login page, and it would stay after the app is gone. | Limited to the path of the app; `Clear-Site-Data` is removed. |
+| 12 | **Medium** | Anybody with an account could send any number of mails with the issue form. | 10 in five minutes. |
+| 13 | **Low** | User names in log messages could contain line breaks, and so forge log lines. | Control characters are replaced and long values are cut. |
+| 14 | **Low** | Transferring the app of a user with a long name with accents ended the request in a panic. | Characters are cut, not bytes; ones that are not allowed in a URL are replaced. |
+| 15 | **Low** | OpenID Connect: the user info could be about another subject than the id token, and requests to the provider had no time-out. | Compared, and 30 seconds. |
+| 16 | **Low** | `Upgrade: h2c` was forwarded; an app that supports it would take requests ShinyProxy does not see. | Only `websocket` is. |
+| 17 | **Low** | A Docker container that was created but did not start stayed behind, with its ports. The names of anonymous users had 48 random bits. The time zone could be 2 MB of any text. | Removed; 128 bits; checked. |
+| 18 | Supply chain | `cargo build ... \|\| true` in the `Dockerfile` hid a failed build. The actions of the CI were referenced by tags, which their owners can move. | The build fails, and the actions are pinned to commits. |
+| 19 | Supply chain | The lock file had 24 advisories in 11 crates, published since the first review: among them two XSS in `ammonia` (which cleans the descriptions of apps), eleven in the mail client, and an authorization bypass in `jsonwebtoken`. The Marvin attack in `rsa`, accepted until now, has a fix. | All updated (`sqlx` 0.9, `jsonwebtoken` 12, `kube` 5, ...); no vulnerability is accepted any more. |
+
+Measured on the same machine, one attacking client:
+
+| Attack | Before | After |
+| --- | --- | --- |
+| Memory after 160 000 requests without a cookie | 586 MB, still growing | 221 MB, at its limit |
+| Passwords checked per second (64 connections, bcrypt) | 60, on all 4 cores | 10 in total, then 429 |
+| Login page for others meanwhile (p50) | 12.2 ms | 1.4 ms |
+| Silent and slow connections still open after 34 s | 150 of 200 | 0 of 200 |
+
+**Open**, because they need a decision or a change in the deployment:
+
+* Medium: apps on the same Docker network can reach each other without ShinyProxy. See *Around the apps* in
+  [HARDENING.md](HARDENING.md).
+* Medium: all apps share the origin of ShinyProxy (as in Java). The lasting fix is a domain per app.
+* Low: no limit on the connections of one address, and no limit on the sessions in Redis; both belong into the
+  reverse proxy.
+* Low: the user name of OpenID Connect is the `email` claim by default (as in Java). With a provider where users
+  choose their address without verifying it, use another `proxy.openid.username-attribute`.
+* Not reviewed in depth: the Kubernetes and ECS backends.
+
+# First review (October 2026)
 
 This review covers the whole Rust implementation (about 42,000 lines) against ShinyProxy 3.2.4 /
 ContainerProxy 1.2.4, the Java versions it replaces. It had three parts:

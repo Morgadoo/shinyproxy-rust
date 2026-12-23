@@ -21,31 +21,37 @@
 
 //! Golden test for the canonical YAML rendering that the ShinyProxy instance id is derived from.
 //!
-//! `fixtures/canonical-edge.expected.yml` was produced by the Java implementation
-//! (`YAMLMapper` with sorted keys, see `docs/COMPATIBILITY.md` for the reference program), so this test
-//! verifies byte compatibility for the tricky cases: string escaping, unicode, empty collections,
-//! nested sequences, nulls, integers and floats.
+//! The `*.expected.yml` fixtures were produced with the Jackson and snakeyaml-engine libraries of ShinyProxy
+//! 3.2.6 (`YAMLMapper` with sorted keys, see `docs/COMPATIBILITY.md` for the reference program), so this test
+//! verifies byte compatibility for the tricky cases: string escaping, unicode, empty collections, nested
+//! sequences, nulls and numbers, and for a realistic configuration with long strings, block scalars, YAML 1.1
+//! booleans and anchors.
 
-use containerproxy::util::{sha1_hex, to_canonical_yaml};
+use containerproxy::util::{canonical_yaml_of, sha1_of_yaml};
 
-const INPUT: &str = include_str!("fixtures/canonical-edge.yml");
-const EXPECTED: &str = include_str!("fixtures/canonical-edge.expected.yml");
+const FIXTURES: &[(&str, &str, &str)] = &[
+    (
+        include_str!("fixtures/canonical-edge.yml"),
+        include_str!("fixtures/canonical-edge.expected.yml"),
+        "c8b3cc1086063446f3234b7c89e61d2c70f898e1",
+    ),
+    (
+        include_str!("fixtures/canonical-realistic.yml"),
+        include_str!("fixtures/canonical-realistic.expected.yml"),
+        "d095d282545ecab29db48aca20d50ecedec5c955",
+    ),
+];
 
 #[test]
 fn renders_the_same_canonical_yaml_as_jackson() {
-    let parsed: serde_json::Value = serde_yaml_ng::from_str(INPUT).expect("fixture parses");
-    let rendered = to_canonical_yaml(&parsed);
-    assert_eq!(
-        rendered, EXPECTED,
-        "\nrendered:\n{rendered}\nexpected:\n{EXPECTED}"
-    );
+    for (input, expected, _) in FIXTURES {
+        assert_eq!(canonical_yaml_of(input).expect("fixture parses"), *expected);
+    }
 }
 
 #[test]
 fn hashes_to_the_value_computed_by_java() {
-    let parsed: serde_json::Value = serde_yaml_ng::from_str(INPUT).expect("fixture parses");
-    assert_eq!(
-        sha1_hex(&to_canonical_yaml(&parsed)),
-        "68594e0ccaeb8b4db199920f58fb595f68641fc4"
-    );
+    for (input, _, hash) in FIXTURES {
+        assert_eq!(sha1_of_yaml(input).as_deref(), Some(*hash));
+    }
 }

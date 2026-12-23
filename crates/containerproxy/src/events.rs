@@ -134,6 +134,22 @@ impl EventBus {
         self.sender.subscribe()
     }
 
+    /// The next event of a subscription; `None` when there will not be another one.
+    ///
+    /// A subscriber that was too slow lost the oldest events, which is no reason to stop listening: anybody can
+    /// cause a burst of events (failed logins), and statistics, logs and seats have to go on after it.
+    pub async fn next(receiver: &mut broadcast::Receiver<Event>) -> Option<Event> {
+        loop {
+            match receiver.recv().await {
+                Ok(event) => return Some(event),
+                Err(broadcast::error::RecvError::Lagged(lost)) => {
+                    tracing::warn!("too many events at once, {lost} of them were not processed");
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+
     /// Number of active subscribers.
     pub fn subscriber_count(&self) -> usize {
         self.sender.receiver_count()
@@ -194,5 +210,26 @@ mod tests {
         }
         .proxy()
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_events_does_not_end_a_subscription() {
+        let bus = EventBus::new();
+        let mut receiver = bus.subscribe();
+        for index in 0..CHANNEL_CAPACITY * 2 {
+            bus.publish(Event::AuthenticationFailed {
+                user_id: index.to_string(),
+            });
+        }
+        bus.publish(Event::UserLoggedIn {
+            user_id: "jack".to_string(),
+        });
+        let mut last = None;
+        for _ in 0..CHANNEL_CAPACITY {
+            last = EventBus::next(&mut receiver).await;
+        }
+        assert!(matches!(last, Some(Event::UserLoggedIn { .. })));
+        drop(bus);
+        assert!(EventBus::next(&mut receiver).await.is_none());
     }
 }

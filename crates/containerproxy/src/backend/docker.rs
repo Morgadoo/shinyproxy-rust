@@ -612,47 +612,25 @@ impl ContainerBackend for DockerBackend {
                 BackendError::FailedToStart(format!("cannot create container {name}: {error}"))
             })?;
 
-        // additional networks the container must join
-        if let Some(networks) = spec
-            .network_connections
-            .value()
-            .filter(|value| !value.is_empty())
-        {
-            for network in networks {
-                self.client
-                    .connect_network(
-                        network,
-                        bollard::models::NetworkConnectRequest {
-                            container: Some(created.id.clone()),
-                            endpoint_config: None,
-                        },
-                    )
+        // a container that cannot be used must not stay behind: nobody knows its id
+        let hostname = match self.launch(&created.id, &name, spec).await {
+            Ok(hostname) => hostname,
+            Err(error) => {
+                let options = RemoveContainerOptionsBuilder::new().force(true).build();
+                if let Err(error) = self
+                    .client
+                    .remove_container(&created.id, Some(options))
                     .await
-                    .map_err(|error| {
-                        BackendError::FailedToStart(format!(
-                            "cannot connect container {name} to network {network}: {error}"
-                        ))
-                    })?;
+                {
+                    tracing::warn!("cannot remove container {name}: {error}");
+                }
+                self.port_allocator.release(&proxy_id);
+                return Err(error);
             }
-        }
-
-        self.client
-            .start_container(
-                &created.id,
-                None::<bollard::query_parameters::StartContainerOptions>,
-            )
-            .await
-            .map_err(|error| {
-                BackendError::FailedToStart(format!("cannot start container {name}: {error}"))
-            })?;
+        };
 
         // where the proxy sends the requests to
         let mut targets = BTreeMap::new();
-        let hostname = if self.config.internal_networking {
-            self.internal_hostname(&created.id).await?
-        } else {
-            self.config.target_host.clone()
-        };
         for mapping in &spec.port_mapping {
             let Some(container_port) = mapping.port else {
                 continue;
@@ -775,7 +753,8 @@ impl ContainerBackend for DockerBackend {
                     BackendError::Backend(format!("cannot pause container {id}: {error}"))
                 })?;
         }
-        self.port_allocator.release(&proxy.id);
+        // The ports stay reserved: they are part of the configuration of the container, so it needs the same
+        // ones when it is resumed. Given to another app in the meantime, the container could not start again.
         Ok(())
     }
 
@@ -796,8 +775,7 @@ impl ContainerBackend for DockerBackend {
                     BackendError::Backend(format!("cannot resume container {id}: {error}"))
                 })?;
 
-            // the host ports of a restarted container are the ones of its configuration, but they were
-            // released while the app was paused, so they are claimed again and the targets are rebuilt
+            // the host ports of a restarted container are the ones of its configuration
             let info = self
                 .client
                 .inspect_container(id, None::<InspectContainerOptions>)
@@ -1020,6 +998,51 @@ impl ContainerBackend for DockerBackend {
 }
 
 impl DockerBackend {
+    /// Starts a container that was created, and tells how it is reached.
+    async fn launch(
+        &self,
+        id: &str,
+        name: &str,
+        spec: &crate::model::spec::ContainerSpec,
+    ) -> Result<String, BackendError> {
+        // additional networks the container must join
+        if let Some(networks) = spec
+            .network_connections
+            .value()
+            .filter(|value| !value.is_empty())
+        {
+            for network in networks {
+                self.client
+                    .connect_network(
+                        network,
+                        bollard::models::NetworkConnectRequest {
+                            container: Some(id.to_string()),
+                            endpoint_config: None,
+                        },
+                    )
+                    .await
+                    .map_err(|error| {
+                        BackendError::FailedToStart(format!(
+                            "cannot connect container {name} to network {network}: {error}"
+                        ))
+                    })?;
+            }
+        }
+
+        self.client
+            .start_container(id, None::<bollard::query_parameters::StartContainerOptions>)
+            .await
+            .map_err(|error| {
+                BackendError::FailedToStart(format!("cannot start container {name}: {error}"))
+            })?;
+
+        if self.config.internal_networking {
+            self.internal_hostname(id).await
+        } else {
+            Ok(self.config.target_host.clone())
+        }
+    }
+
     /// The hostname of a container, used when the proxy talks over the internal container network.
     async fn internal_hostname(&self, id: &str) -> Result<String, BackendError> {
         let info = self

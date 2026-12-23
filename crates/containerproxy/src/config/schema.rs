@@ -129,6 +129,7 @@ static ENGINE_KEYS: &[KeyDef] = {
         scalar("server.servlet.session.timeout", Supported),
         scalar("server.secure-cookies", Supported),
         scalar("server.frame-options", Supported),
+        scalar("server.forward-headers-strategy", Supported),
         scalar(
             "server.use-forward-headers",
             Unsupported("removed in ShinyProxy 3.x"),
@@ -145,6 +146,9 @@ static ENGINE_KEYS: &[KeyDef] = {
             Unsupported("bodies are never buffered"),
         ),
         scalar("spring.session.store-type", Supported),
+        // the names of Spring Boot 4 (ShinyProxy 3.2.5 and newer) and of Spring Boot 3
+        scalar("spring.session.data.redis.flush-mode", Unsupported("Spring Session specific; sessions are written immediately")),
+        scalar("spring.session.data.redis.repository-type", Unsupported("Spring Session specific; there is one Redis session store")),
         scalar("spring.session.redis.flush-mode", Unsupported("Spring Session specific; sessions are written immediately")),
         scalar("spring.session.redis.repository-type", Unsupported("Spring Session specific; there is one Redis session store")),
         scalar("spring.session.timeout", Supported),
@@ -279,6 +283,10 @@ static ENGINE_KEYS: &[KeyDef] = {
         scalar("proxy.container-wait-time", Supported),
         scalar("proxy.container-wait-timeout", Supported),
         scalar("proxy.max-total-instances", Supported),
+        // additions of this implementation, see docs/HARDENING.md
+        scalar("proxy.max-failed-logins", Supported),
+        scalar("proxy.max-app-starts-per-minute", Supported),
+        scalar("proxy.max-sessions", Supported),
         scalar("proxy.default-max-instances", Supported),
         scalar("proxy.default-proxy-max-lifetime", Supported),
         scalar("proxy.default-cache-headers-mode", Supported),

@@ -113,6 +113,9 @@ impl BearerTokenAuthenticator {
         let mut validation = jsonwebtoken::Validation::new(header.alg);
         // the audience must contain the resource id, and the timestamps must be valid
         validation.set_audience(std::slice::from_ref(&self.resource_id));
+        // the audience is only compared when the token has one: without this, a token the provider issued for
+        // any other application (which often has no audience) would be accepted
+        validation.set_required_spec_claims(&["exp", "aud"]);
         validation.validate_exp = true;
         validation.validate_nbf = true;
         // Spring's JwtTimestampValidator allows 60 seconds of clock skew by default

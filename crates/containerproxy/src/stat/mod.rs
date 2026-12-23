@@ -221,7 +221,7 @@ impl Metrics {
         let metrics = self.clone();
         let mut receiver = events.subscribe();
         tokio::spawn(async move {
-            while let Ok(event) = receiver.recv().await {
+            while let Some(event) = crate::events::EventBus::next(&mut receiver).await {
                 metrics.handle(&event);
             }
         });

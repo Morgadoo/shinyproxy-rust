@@ -122,6 +122,9 @@ pub struct ProxySettings {
     pub container_wait_time: Option<FlexI64>,
     pub container_wait_timeout: Option<FlexI64>,
     pub max_total_instances: Option<FlexI64>,
+    pub max_failed_logins: Option<FlexI64>,
+    pub max_app_starts_per_minute: Option<FlexI64>,
+    pub max_sessions: Option<FlexI64>,
     pub default_max_instances: Option<FlexString>,
     pub default_proxy_max_lifetime: Option<FlexI64>,
     pub default_cache_headers_mode: Option<String>,
@@ -232,6 +235,26 @@ impl ProxySettings {
     /// Maximum number of proxies across all users (`proxy.max-total-instances`, default -1 = unlimited).
     pub fn max_total_instances(&self) -> i64 {
         self.max_total_instances.map(|value| value.0).unwrap_or(-1)
+    }
+
+    /// How many failed logins a client may have for one user in five minutes (default 10, -1 = unlimited).
+    pub fn max_failed_logins(&self) -> i64 {
+        self.max_failed_logins.map(|value| value.0).unwrap_or(10)
+    }
+
+    /// How many apps a client or a user may start per minute (default -1 = unlimited).
+    pub fn max_app_starts_per_minute(&self) -> i64 {
+        self.max_app_starts_per_minute
+            .map(|value| value.0)
+            .unwrap_or(-1)
+    }
+
+    /// How many sessions are kept in memory (default 50000).
+    pub fn max_sessions(&self) -> usize {
+        self.max_sessions
+            .and_then(|value| usize::try_from(value.0).ok())
+            .filter(|sessions| *sessions > 0)
+            .unwrap_or(50_000)
     }
 
     /// Whether proxies are stopped when ShinyProxy shuts down (default true).
@@ -698,6 +721,7 @@ pub struct ServerSettings {
     pub frame_options: Option<String>,
     /// Removed in ShinyProxy 3.x; a warning is logged when it is present.
     pub use_forward_headers: Option<String>,
+    pub forward_headers_strategy: Option<String>,
 }
 
 impl ServerSettings {
@@ -717,6 +741,17 @@ impl ServerSettings {
     /// Whether cookies are marked `Secure` (default false).
     pub fn secure_cookies(&self) -> bool {
         self.secure_cookies.map(|value| value.0).unwrap_or(false)
+    }
+
+    /// Whether a reverse proxy sets the `X-Forwarded-*` headers (`server.forward-headers-strategy` is `native`
+    /// or `framework`), so that they tell which client a request comes from.
+    pub fn trusts_forward_headers(&self) -> bool {
+        self.forward_headers_strategy
+            .as_deref()
+            .is_some_and(|strategy| {
+                strategy.eq_ignore_ascii_case("native")
+                    || strategy.eq_ignore_ascii_case("framework")
+            })
     }
 
     /// `X-Frame-Options` behaviour (default `disable`).

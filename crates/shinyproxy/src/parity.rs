@@ -25,11 +25,11 @@
 //!
 //! * `cargo run -p shinyproxy --example record-parity -- --base-url http://127.0.0.1:8091` records the
 //!   answers of a *running* server (the Java jar) into
-//!   `crates/shinyproxy/tests/fixtures/parity/java-3.2.4.json`;
+//!   `crates/shinyproxy/tests/fixtures/parity/java-3.2.6.json`;
 //! * `crates/shinyproxy/tests/parity.rs` replays the same scenarios against this implementation and compares
 //!   them with the recorded answers.
 //!
-//! That way the parity with ShinyProxy 3.2.4 is checked by `cargo test`, without a JVM and without Docker.
+//! That way the parity with ShinyProxy 3.2.6 is checked by `cargo test`, without a JVM and without Docker.
 //! The differences that are accepted (and documented in `docs/COMPATIBILITY.md`) are listed in
 //! [`ACCEPTED_DIFFERENCES`].
 
@@ -116,6 +116,18 @@ impl Scenario {
             path,
             who,
             accept: None,
+            body: None,
+        }
+    }
+
+    /// A page opened in a browser: the `Accept` header decides whether an error is a page or a document.
+    const fn browser(name: &'static str, path: &'static str, who: As) -> Scenario {
+        Scenario {
+            name,
+            method: "GET",
+            path,
+            who,
+            accept: Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
             body: None,
         }
     }
@@ -251,6 +263,39 @@ pub const SCENARIOS: &[Scenario] = &[
     Scenario::get("css", "/css/default.css", As::Anonymous),
     Scenario::get("favicon-without-path", "/favicon", As::Anonymous),
     Scenario::get("unknown-asset", "/css/does-not-exist.css", As::Anonymous),
+    // the same errors in a browser, which gets a page
+    Scenario::browser("browser-unknown-path", "/does-not-exist", As::User),
+    Scenario::browser("browser-unknown-asset", "/css/nope.css", As::Anonymous),
+    Scenario::browser("browser-admin-page-user", "/admin", As::User),
+    Scenario::browser("browser-app-no-access", "/app/02_admin_only", As::User),
+    Scenario::browser("browser-wrong-method", "/issue", As::User),
+    Scenario::browser("browser-rejected-path", "/a%2fb", As::User),
+    Scenario::browser("browser-index-anonymous", "/", As::Anonymous),
+    // ... and in any other client
+    Scenario::get("unknown-path", "/does-not-exist", As::User),
+    Scenario::get("wrong-method", "/issue", As::User),
+    Scenario::get("rejected-path", "/a%2fb", As::User),
+    Scenario::get("error-page", "/error", As::User),
+    Scenario::get("app-access-denied-page", "/app-access-denied", As::User),
+    Scenario::get("grafana-not-configured", "/grafana", As::Admin),
+    Scenario::get("api-docs-disabled", "/v3/api-docs", As::User),
+    Scenario::get("refresh-openid-without-openid", "/refresh-openid", As::User),
+    // the paths with and without a slash at the end: ShinyProxy 3.2.5 stopped treating them as the same, only
+    // the app pages (`/app/{app}/**`) still accept both
+    Scenario::get("app-page-slash", "/app/01_hello/", As::User),
+    Scenario::get("app-page-instance-slash", "/app_i/01_hello/_/", As::User),
+    Scenario::get("app-page-sub-path", "/app/01_hello/sub/page/", As::User),
+    Scenario::get("app-page-no-access-slash", "/app/02_admin_only/", As::User),
+    Scenario::get("admin-page-slash", "/admin/", As::Admin),
+    Scenario::get("about-page-slash", "/admin/about/", As::Admin),
+    Scenario::get("login-page-slash", "/login/", As::Anonymous),
+    Scenario::json("api-specs-slash", "/api/proxyspec/", As::User),
+    Scenario::json("api-proxies-slash", "/api/proxy/", As::User),
+    Scenario::json("admin-data-slash", "/admin/data/", As::Admin),
+    Scenario::json("heartbeat-slash", "/heartbeat/does-not-exist/", As::User),
+    Scenario::json("heartbeat-slash-anonymous", "/heartbeat/x/", As::Anonymous),
+    Scenario::json("api-root-anonymous", "/api", As::Anonymous),
+    Scenario::json("app-proxy-root-anonymous", "/app_proxy", As::Anonymous),
 ];
 
 /// The recorded answer of one scenario.
@@ -267,7 +312,7 @@ pub struct Answer {
 /// A recorded fixture: the answers of one implementation to every scenario.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Fixture {
-    /// What produced the answers (for example `Java ShinyProxy 3.2.4`).
+    /// What produced the answers (for example `Java ShinyProxy 3.2.6`).
     pub implementation: String,
     /// When it was recorded.
     pub recorded_at: String,

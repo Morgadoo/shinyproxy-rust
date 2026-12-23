@@ -176,12 +176,14 @@ impl SessionService for MemorySessionService {
         users.sort();
         users.dedup();
         // a user who still uses another session (another browser) has not left
-        users.retain(|user_id| {
-            !self
+        if !users.is_empty() {
+            let active: HashSet<String> = self
                 .sessions
                 .iter()
-                .any(|entry| &entry.value().0 == user_id)
-        });
+                .map(|entry| entry.value().0.clone())
+                .collect();
+            users.retain(|user_id| !active.contains(user_id));
+        }
         users
     }
 
@@ -206,6 +208,8 @@ pub struct RedisSessionService {
     active: AtomicI64,
     /// When the expiry of a session was last written by *this* server (epoch millis).
     refreshed: DashMap<String, i64>,
+    /// When `refreshed` was trimmed last (epoch millis).
+    trimmed: AtomicI64,
 }
 
 impl RedisSessionService {
@@ -216,6 +220,7 @@ impl RedisSessionService {
             logged_in: AtomicI64::new(-1),
             active: AtomicI64::new(-1),
             refreshed: DashMap::new(),
+            trimmed: AtomicI64::new(0),
         }
     }
 
@@ -247,9 +252,18 @@ impl SessionService for RedisSessionService {
     fn should_refresh_expiry(&self, session_id: &str, timeout: Duration) -> bool {
         let now = crate::model::proxy::now_millis();
         let interval = (timeout.as_millis() as i64 / 4).max(1);
-        // the map is trimmed with the same window, so it cannot grow without bound
-        self.refreshed
-            .retain(|_, refreshed| now - *refreshed < timeout.as_millis() as i64);
+        // the map is trimmed with the same window, so it cannot grow without bound; this runs for every
+        // request, so not each time (it visits all sessions)
+        let trimmed = self.trimmed.load(Ordering::Relaxed);
+        if now - trimmed >= interval
+            && self
+                .trimmed
+                .compare_exchange(trimmed, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.refreshed
+                .retain(|_, refreshed| now - *refreshed < timeout.as_millis() as i64);
+        }
         match self.refreshed.get(session_id).map(|entry| *entry.value()) {
             Some(last) if now - last < interval => false,
             _ => {

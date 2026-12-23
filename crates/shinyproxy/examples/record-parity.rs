@@ -22,14 +22,14 @@
 //! Records the answers of a running ShinyProxy as a parity fixture.
 //!
 //! Point it at the Java implementation to refresh
-//! `crates/shinyproxy/tests/fixtures/parity/java-3.2.4.json`, which `cargo test -p shinyproxy --test parity`
+//! `crates/shinyproxy/tests/fixtures/parity/java-3.2.6.json`, which `cargo test -p shinyproxy --test parity`
 //! then compares this implementation against:
 //!
 //! ```sh
-//! java -jar shinyproxy-3.2.4-exec.jar --spring.config.location=parity.yml --proxy.port=8091 &
+//! java -jar shinyproxy-3.2.6.jar --spring.config.location=parity.yml --proxy.port=8091 &
 //! cargo run -p shinyproxy --example record-parity -- \
-//!     --base-url http://127.0.0.1:8091 --implementation "Java ShinyProxy 3.2.4" \
-//!     --out crates/shinyproxy/tests/fixtures/parity/java-3.2.4.json
+//!     --base-url http://127.0.0.1:8091 --implementation "Java ShinyProxy 3.2.6" \
+//!     --out crates/shinyproxy/tests/fixtures/parity/java-3.2.6.json
 //! ```
 //!
 //! The configuration both servers need is `shinyproxy::parity::PARITY_CONFIG`; `--write-config <path>` writes
@@ -63,10 +63,10 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let base_url = value("--base-url", "http://127.0.0.1:8091");
-    let implementation = value("--implementation", "Java ShinyProxy 3.2.4");
+    let implementation = value("--implementation", "Java ShinyProxy 3.2.6");
     let out = value(
         "--out",
-        "crates/shinyproxy/tests/fixtures/parity/java-3.2.4.json",
+        "crates/shinyproxy/tests/fixtures/parity/java-3.2.6.json",
     );
 
     let mut answers = BTreeMap::new();

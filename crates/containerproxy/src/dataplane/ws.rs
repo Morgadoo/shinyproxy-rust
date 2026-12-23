@@ -36,6 +36,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 /// Forwards a request that may upgrade to a WebSocket connection.
 ///
@@ -51,14 +52,8 @@ pub async fn proxy_upgrade(
     let client_upgrade = request
         .extensions_mut()
         .remove::<hyper::upgrade::OnUpgrade>();
-    // pings are WebSocket frames, so only a WebSocket gets them; another protocol (`h2c`, ...) is
-    // tunnelled as it is
-    let websocket = request
-        .headers()
-        .get(axum::http::header::UPGRADE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
 
+    // (only the handshake of a WebSocket reaches the app, see `filter_headers`)
     let response = super::http::forward(request, url, options).await?;
     if response.status() != axum::http::StatusCode::SWITCHING_PROTOCOLS {
         return Ok(response);
@@ -77,21 +72,10 @@ pub async fn proxy_upgrade(
                         return;
                     }
                 };
-                observer.opened();
-                let mut client = hyper_util::rt::TokioIo::new(client);
-                let mut upstream = hyper_util::rt::TokioIo::new(upstream);
-                let result = if websocket {
-                    tunnel(client, upstream, heartbeat_rate, observer).await
-                } else {
-                    let copied = tokio::io::copy_bidirectional(&mut client, &mut upstream)
-                        .await
-                        .map(|_| ());
-                    observer.closed();
-                    copied
-                };
-                if let Err(error) = result {
-                    tracing::debug!("websocket tunnel ended: {error}");
-                }
+                let ended = observer.opened();
+                let client = hyper_util::rt::TokioIo::new(client);
+                let upstream = hyper_util::rt::TokioIo::new(upstream);
+                tunnel(client, upstream, heartbeat_rate, observer, ended).await;
             });
         }
         _ => tracing::warn!("cannot tunnel websocket: no upgrade available"),
@@ -126,8 +110,11 @@ pub trait TunnelObserver: Send + Sync + 'static {
     /// The app answered a ping (or traffic was seen), which counts as a heartbeat.
     fn heartbeat(&self);
 
-    /// The tunnel was opened (used to count the open connections).
-    fn opened(&self) {}
+    /// The tunnel was opened (used to count the open connections). It has to end as soon as one of the tokens
+    /// is cancelled.
+    fn opened(&self) -> Vec<CancellationToken> {
+        Vec::new()
+    }
 
     /// The tunnel was closed.
     fn closed(&self) {}
@@ -141,7 +128,12 @@ impl TunnelObserver for NoopObserver {
     fn heartbeat(&self) {}
 }
 
-/// Copies data between the client and the app until one side closes the connection.
+/// How long the other side may take to close after one side did. Without a limit an app that never closes its
+/// connections would keep two of them open for every client that left.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Copies data between the client and the app until one side closes the connection, or a token of `ended` is
+/// cancelled.
 ///
 /// While the connection is idle, a WebSocket ping is sent to the *client* every `heartbeat_rate`; the
 /// pong of the client (and any traffic on the connection) is reported to the observer as a heartbeat.
@@ -150,8 +142,8 @@ pub async fn tunnel<Client, Upstream>(
     upstream: Upstream,
     heartbeat_rate: Duration,
     observer: Arc<dyn TunnelObserver>,
-) -> std::io::Result<()>
-where
+    ended: Vec<CancellationToken>,
+) where
     Client: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     Upstream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -164,7 +156,7 @@ where
     let last_activity = Arc::new(std::sync::atomic::AtomicI64::new(now_millis()));
 
     // client -> app; pongs of the injected pings are heartbeats and are not forwarded
-    let to_upstream = {
+    let mut to_upstream = {
         let upstream_write = upstream_write.clone();
         let closed = closed.clone();
         let observer = observer.clone();
@@ -208,7 +200,7 @@ where
     };
 
     // app -> client
-    let to_client = {
+    let mut to_client = {
         let client_write = client_write.clone();
         let closed = closed.clone();
         let last_activity = last_activity.clone();
@@ -266,10 +258,22 @@ where
         })
     };
 
-    let _ = tokio::join!(to_upstream, to_client);
+    let ended = async {
+        if ended.is_empty() {
+            std::future::pending::<()>().await;
+        }
+        futures::future::select_all(ended.iter().map(|token| Box::pin(token.cancelled()))).await;
+    };
+    tokio::select! {
+        _ = &mut to_upstream => { let _ = tokio::time::timeout(CLOSE_TIMEOUT, &mut to_client).await; }
+        _ = &mut to_client => { let _ = tokio::time::timeout(CLOSE_TIMEOUT, &mut to_upstream).await; }
+        _ = ended => {}
+    }
+    // dropping what is left closes both connections
+    to_upstream.abort();
+    to_client.abort();
     pings.abort();
     observer.closed();
-    Ok(())
 }
 
 /// Current time in epoch milliseconds.
@@ -332,9 +336,9 @@ mod tests {
                 app_side,
                 Duration::from_millis(50),
                 tunnel_observer,
+                Vec::new(),
             )
-            .await
-            .expect("tunnel");
+            .await;
         });
 
         // client -> app
@@ -370,9 +374,9 @@ mod tests {
                 app_side,
                 Duration::from_millis(30),
                 tunnel_observer,
+                Vec::new(),
             )
-            .await
-            .expect("tunnel");
+            .await;
         });
 
         // the client (browser) receives our ping ...
@@ -396,5 +400,36 @@ mod tests {
         drop(client);
         drop(app);
         handle.await.expect("tunnel task");
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_ends_with_its_app_and_does_not_wait_for_a_side_that_never_closes() {
+        for cancel in [true, false] {
+            let (client, client_side) = tokio::io::duplex(1024);
+            let (mut app, app_side) = tokio::io::duplex(1024);
+            let token = CancellationToken::new();
+            let running = tokio::spawn(tunnel(
+                client_side,
+                app_side,
+                Duration::from_secs(60),
+                Arc::new(NoopObserver),
+                vec![CancellationToken::new(), token.clone()],
+            ));
+            if cancel {
+                token.cancel();
+            } else {
+                // the browser is gone, but the app keeps its connection open
+                drop(client);
+            }
+            tokio::time::timeout(CLOSE_TIMEOUT + Duration::from_secs(3), running)
+                .await
+                .expect("the tunnel ends")
+                .expect("no panic");
+            assert_eq!(
+                app.read(&mut [0u8; 8]).await.unwrap(),
+                0,
+                "the app is disconnected"
+            );
+        }
     }
 }

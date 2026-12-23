@@ -32,6 +32,7 @@ use axum::routing::{any, get, post};
 use axum::{Form, Router};
 use containerproxy::auth::{AuthError, AuthenticatedUser, LoginForm};
 use containerproxy::spec::SpecProvider;
+use containerproxy::util::for_log;
 use containerproxy::web::security::{found, is_admin_path, is_public_path, no_cache_headers};
 use containerproxy::web::session::SessionData;
 use containerproxy::web::{assets, session};
@@ -39,6 +40,7 @@ use minijinja::Value as TemplateValue;
 use tower_sessions::Session;
 
 use super::model::{prepare_model, Page};
+use super::protection::{is_app_path, too_many_requests, with_own_body, ClientAddress};
 use super::state::AppState;
 
 /// Builds the router of the ShinyProxy user interface.
@@ -54,8 +56,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(&path("/"), get(index))
         // --- apps ---
         .route(&path("/app/{app}"), get(super::apps::app_page))
+        .route(&path("/app/{app}/"), get(super::apps::app_page))
         .route(&path("/app/{app}/{*sub}"), get(super::apps::app_page))
         .route(&path("/app_i/{app}/{instance}"), get(super::apps::app_page))
+        .route(
+            &path("/app_i/{app}/{instance}/"),
+            get(super::apps::app_page),
+        )
         .route(
             &path("/app_i/{app}/{instance}/{*sub}"),
             get(super::apps::app_page),
@@ -217,34 +224,12 @@ async fn request_firewall(
         request.uri().path()
     );
 
-    let wants_html = request
-        .headers()
-        .get(header::ACCEPT)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|accept| accept.contains("text/html"));
-    if !wants_html {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({"status": "fail", "data": "bad request"})),
-        )
-            .into_response();
+    // this runs outside of the layer that turns the document into a page
+    if accepts_html(request.headers()) {
+        error_html(&state, StatusCode::BAD_REQUEST)
+    } else {
+        error_answer(StatusCode::BAD_REQUEST)
     }
-    let mut model = serde_json::Map::new();
-    model.insert("title".into(), serde_json::json!(state.resolve_title(None)));
-    model.insert("shortError".into(), serde_json::json!("Bad Request"));
-    model.insert(
-        "description".into(),
-        serde_json::json!("You are not allowed to send this request."),
-    );
-    model.insert(
-        "mainPage".into(),
-        serde_json::json!(state.context_path_with_slash()),
-    );
-    model.insert(
-        "contextPath".into(),
-        serde_json::json!(state.context_path_with_slash()),
-    );
-    (StatusCode::BAD_REQUEST, render(&state, "error.html", model)).into_response()
 }
 
 /// Paths `CustomHeaderAuthenticationFilter` does not authenticate (the logout page and the styles).
@@ -304,15 +289,29 @@ pub struct CurrentUser(pub Option<AuthenticatedUser>);
 #[derive(Debug, Clone, Copy)]
 pub struct CredentialsInHeader;
 
-/// Authorization middleware, mirroring the matcher order of the Java `WebSecurityConfig`.
+/// Everything around a request: who may do it, its body, and the page for an error.
+///
+/// One layer instead of three, because every layer costs a request to an app a few microseconds.
 async fn authorize(
     State(state): State<Arc<AppState>>,
+    session: Session,
+    request: Request,
+    next: Next,
+) -> Response {
+    let html = accepts_html(request.headers());
+    let response = authorized(&state, session, request, next).await;
+    error_pages(&state, html, response)
+}
+
+/// Checks the access to a path, mirroring the matcher order of the Java `WebSecurityConfig`, and handles it.
+async fn authorized(
+    state: &Arc<AppState>,
     session: Session,
     mut request: Request,
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
-    let path = strip_context_path(&state, &path);
+    let path = strip_context_path(state, &path);
 
     let mut data = SessionData::load(&session).await;
 
@@ -348,10 +347,21 @@ async fn authorize(
     // HTTP Basic (`http.httpBasic(...)` of `WebSecurityConfig`): API clients of the backends with a login
     // form send their credentials with every request; like Spring Security 6 the result is kept for this
     // request only, not in the session
-    if data.user.is_none() && state.auth.uses_login_form() {
+    // (not on the public paths, which need no user: checking a password is expensive)
+    let client = state.client_address(&request);
+    request.extensions_mut().insert(client);
+    if data.user.is_none()
+        && state.auth.uses_login_form()
+        && !is_public_path(&path, &state.identifiers.instance_id)
+    {
         if let Some(credentials) = containerproxy::auth::basic_credentials(request.headers()) {
+            let attempt = match state.logins.attempt(client, &credentials.username) {
+                Ok(attempt) => attempt,
+                Err(wait) => return too_many_requests(wait),
+            };
             match state.auth.authenticate_async(&credentials).await {
                 Ok(user) => {
+                    attempt.succeeded();
                     tracing::debug!("Request authenticated with HTTP Basic [user: {}]", user.id);
                     data.user = Some(user);
                     credentials_in_header = true;
@@ -359,7 +369,7 @@ async fn authorize(
                 Err(error) => {
                     tracing::info!(
                         "Authentication failure [user: {}] [error: {error}]",
-                        credentials.username
+                        for_log(&credentials.username)
                     );
                     state.proxies.events().publish(
                         containerproxy::events::Event::AuthenticationFailed {
@@ -415,7 +425,7 @@ async fn authorize(
     if data.user.is_some()
         && state.openid.is_some()
         && refreshes_openid(&path)
-        && !super::oidc::refresh_if_needed(&state, &session, &mut data).await
+        && !super::oidc::refresh_if_needed(state, &session, &mut data).await
     {
         data.user = None;
         data.store(&session).await;
@@ -430,7 +440,7 @@ async fn authorize(
     // using a session keeps it alive: Spring Session writes `lastAccessedTime` on every request, while
     // `tower-sessions` only moves the expiry when the session is *modified*. Without this, a user that is
     // active for longer than `spring.session.timeout` would suddenly be logged out (found by the soak run).
-    keep_session_alive(&state, &session).await;
+    keep_session_alive(state, &session).await;
 
     let user = data.user.clone();
     // the session service counts the users that are logged in (`absolute_users_logged_in`) and those that
@@ -476,13 +486,13 @@ async fn authorize(
                     state.auth.login_redirect()
                 ))
             };
-            add_headers(&state, &path, &mut answer);
+            add_headers(state, &path, &mut answer);
             return answer;
         }
         if is_admin_path(&path) && !state.is_admin(user.as_ref()) {
-            // Spring's access denied handler answers with the API document, whatever the request asked for —
-            // except on the paths of `AuthenticationRequiredFilter`, which turns *any* access denial into the
-            // document that makes the browser code log the user in again (`/admin/data` is such a path)
+            // Spring's access denied handler forwards to the `ErrorController`, except on the paths of
+            // `AuthenticationRequiredFilter`, which turns *any* access denial into the document that makes the
+            // browser code log the user in again (`/admin/data` is such a path)
             let mut answer = if needs_authentication_answer(&path) {
                 (
                     StatusCode::GONE,
@@ -493,19 +503,19 @@ async fn authorize(
                 )
                     .into_response()
             } else {
-                (
-                    StatusCode::FORBIDDEN,
-                    axum::Json(serde_json::json!({"status": "fail", "data": "forbidden"})),
-                )
-                    .into_response()
+                error_answer(StatusCode::FORBIDDEN)
             };
-            add_headers(&state, &path, &mut answer);
+            add_headers(state, &path, &mut answer);
             return answer;
         }
     }
 
-    let mut response = next.run(request).await;
-    add_headers(&state, &path, &mut response);
+    let mut response = if is_app_path(&path) {
+        next.run(request).await
+    } else {
+        with_own_body(request, next).await
+    };
+    add_headers(state, &path, &mut response);
     response
 }
 
@@ -554,9 +564,16 @@ async fn keep_session_alive(state: &AppState, session: &Session) {
 /// Whether an unauthenticated request to this path is answered with the API document instead of a redirect
 /// to the login page (`AuthenticationRequiredFilter.REQUEST_MATCHER`).
 fn needs_authentication_answer(path: &str) -> bool {
-    path.starts_with("/app_proxy/")
-        || path.starts_with("/heartbeat/")
-        || path.starts_with("/api/")
+    // `/x/**` also matches `/x`, `/x/*` is exactly one more segment
+    let below = |prefix: &str| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    below("/app_proxy")
+        || below("/api")
+        || path
+            .strip_prefix("/heartbeat/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
         || path == "/admin/data"
         || path == "/issue"
 }
@@ -598,14 +615,12 @@ fn is_saveable_request(request: &Request) -> bool {
         })
 }
 
-fn wants_json(headers: &HeaderMap) -> bool {
+/// Whether a client asks for a page: `*/*` alone does not count, as in Spring.
+fn accepts_html(headers: &HeaderMap) -> bool {
     headers
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|accept| accept.contains("application/json") && !accept.contains("text/html"))
-        || headers
-            .get("x-requested-with")
-            .is_some_and(|value| value == "XMLHttpRequest")
+        .is_some_and(|accept| accept.contains("text/html"))
 }
 
 fn strip_context_path(state: &AppState, path: &str) -> String {
@@ -693,6 +708,9 @@ async fn login_page(
 
     let error = match query.get("error").map(String::as_str) {
         Some("expired") => Some("Your session has expired, please try again".to_string()),
+        Some("throttled") => {
+            Some("Too many failed attempts, please try again in a few minutes".to_string())
+        }
         Some(_) => Some("Invalid user name or password".to_string()),
         None => None,
     };
@@ -730,7 +748,9 @@ async fn login_page(
 /// Handles the login form (Spring's `formLogin`).
 async fn login_submit(
     State(state): State<Arc<AppState>>,
+    axum::Extension(client): axum::Extension<ClientAddress>,
     session: Session,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let context_path = state.context_path_with_slash();
@@ -747,8 +767,22 @@ async fn login_submit(
         password: form.get("password").cloned().unwrap_or_default(),
     };
 
+    let attempt = match state.logins.attempt(client, &credentials.username) {
+        Ok(attempt) => attempt,
+        Err(wait) => {
+            tracing::warn!(
+                "Too many failed logins [user: {}] [client: {client:?}]",
+                for_log(&credentials.username)
+            );
+            if accepts_html(&headers) {
+                return found(&format!("{context_path}login?error=throttled"));
+            }
+            return too_many_requests(wait);
+        }
+    };
     match state.auth.authenticate_async(&credentials).await {
         Ok(user) => {
+            attempt.succeeded();
             tracing::info!("User logged in [user: {}]", user.id);
             state
                 .proxies
@@ -777,7 +811,7 @@ async fn login_submit(
         Err(error) => {
             tracing::info!(
                 "Authentication failure [user: {}] [error: {error}]",
-                credentials.username
+                for_log(&credentials.username)
             );
             state
                 .proxies
@@ -810,7 +844,15 @@ async fn logout(State(state): State<Arc<AppState>>, session: Session) -> Respons
     let mut data = data;
     let logged_out = data.user.take();
     data.user_initiated_logout = true;
-    state.sessions.forget(&session::session_id(&session));
+    let session_id = session::session_id(&session);
+    state.sessions.forget(&session_id);
+    // the WebSockets this browser opened end with its session, also those of apps that keep running
+    state
+        .proxies
+        .tunnels()
+        .end(&containerproxy::dataplane::tunnels::Owner::Session(
+            session_id,
+        ));
     data.store(&session).await;
     let _ = session.flush().await;
 
@@ -906,58 +948,18 @@ async fn app_access_denied(State(state): State<Arc<AppState>>) -> Response {
             format_args!("/{}", state.identifiers.instance_id)
         )),
     );
-    (
-        StatusCode::FORBIDDEN,
-        render(&state, "app-access-denied.html", model),
-    )
-        .into_response()
+    // with status 200, as in Java: it is a page to redirect to, not the answer of a denied request
+    render(&state, "app-access-denied.html", model)
 }
 
-/// The error page (`ErrorController`), rendered as HTML or JSON depending on the request.
-async fn error_page(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    let status = query
-        .get("status")
-        .and_then(|value| value.parse::<u16>().ok())
-        .and_then(|value| StatusCode::from_u16(value).ok())
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-
-    if wants_json(&headers) {
-        return (
-            status,
-            axum::Json(serde_json::json!({"status": "fail", "data": status.canonical_reason()})),
-        )
-            .into_response();
+/// `GET /error`, opened directly: there is no error to show, so this is the generic document. Java answers a
+/// browser with status 200 here.
+async fn error_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let status = StatusCode::INTERNAL_SERVER_ERROR;
+    if accepts_html(&headers) {
+        return error_html(&state, status);
     }
-
-    let (short_error, description) = match status {
-        StatusCode::NOT_FOUND => ("Not found", "The requested page could not be found."),
-        StatusCode::FORBIDDEN => (
-            "Forbidden",
-            "You do not have access to this page or application.",
-        ),
-        _ => (
-            "An error occurred",
-            "Please try again or contact your administrator.",
-        ),
-    };
-
-    let mut model = serde_json::Map::new();
-    model.insert("title".into(), serde_json::json!(state.resolve_title(None)));
-    model.insert("shortError".into(), serde_json::json!(short_error));
-    model.insert("description".into(), serde_json::json!(description));
-    model.insert(
-        "mainPage".into(),
-        serde_json::json!(state.context_path_with_slash()),
-    );
-    model.insert(
-        "contextPath".into(),
-        serde_json::json!(state.context_path_with_slash()),
-    );
-    (status, render(&state, "error.html", model)).into_response()
+    error_answer(status)
 }
 
 /// `GET /favicon.ico` and `GET /{instanceId}/favicon` (`FaviconController`).
@@ -1047,26 +1049,102 @@ async fn static_asset(
 }
 
 /// The answer for a path that does not exist.
-///
-/// The `ErrorController` of the Java implementation answers every unknown path with this document, whatever
-/// the request asked for (verified with the parity fixture).
 async fn not_found() -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        axum::Json(serde_json::json!({"status": "error", "data": "not found"})),
+    error_answer(StatusCode::NOT_FOUND)
+}
+
+/// Marks an answer of the `ErrorController`: a browser gets a page instead of this document.
+#[derive(Debug, Clone, Copy)]
+struct ErrorAnswer;
+
+/// The document of the `ErrorController` for a status; [`error_pages`] turns it into a page for a browser.
+pub(crate) fn error_answer(status: StatusCode) -> Response {
+    let (kind, data) = match status {
+        StatusCode::NOT_FOUND => ("error", "not found"),
+        StatusCode::FORBIDDEN => ("fail", "forbidden"),
+        StatusCode::BAD_REQUEST => ("fail", "bad request"),
+        StatusCode::METHOD_NOT_ALLOWED => ("fail", "method not allowed"),
+        _ => ("error", "unrecoverable error"),
+    };
+    let mut response = (
+        status,
+        axum::Json(serde_json::json!({"status": kind, "data": data})),
     )
-        .into_response()
+        .into_response();
+    response.extensions_mut().insert(ErrorAnswer);
+    response
+}
+
+/// The page of the `ErrorController` for a status.
+fn error_html(state: &AppState, status: StatusCode) -> Response {
+    let (short_error, description) = match status {
+        StatusCode::NOT_FOUND => ("Not found", "The requested page was not found"),
+        StatusCode::FORBIDDEN => ("Forbidden", "You do not have access to this page"),
+        StatusCode::BAD_REQUEST => ("Bad Request", "You are not allowed to send this request."),
+        StatusCode::METHOD_NOT_ALLOWED => ("Method not allowed", ""),
+        _ => ("ShinyProxy experienced an unrecoverable error.", ""),
+    };
+    let mut model = serde_json::Map::new();
+    for (key, value) in [
+        ("title", state.resolve_title(None).as_str()),
+        ("shortError", short_error),
+        ("description", description),
+        ("mainPage", state.context_path_with_slash()),
+        ("contextPath", state.context_path_with_slash()),
+    ] {
+        model.insert(key.into(), serde_json::json!(value));
+    }
+    (status, render_html(state, "error.html", model)).into_response()
+}
+
+/// Shows the errors of the server itself as a page to a browser (`ErrorController`, which has one handler that
+/// produces `text/html` and one that produces `application/json`; a client that accepts anything gets the
+/// document). The answers of the API and of the apps are never touched.
+fn error_pages(state: &AppState, html: bool, response: Response) -> Response {
+    let extensions = response.extensions();
+    let marked = extensions.get::<ErrorAnswer>().is_some();
+    // the router answers a wrong method itself, without a body
+    let wrong_method = response.status() == StatusCode::METHOD_NOT_ALLOWED
+        && extensions
+            .get::<containerproxy::dataplane::AppAnswer>()
+            .is_none();
+    if !(marked && html || wrong_method) {
+        return response;
+    }
+
+    let status = response.status();
+    let mut answer = if html {
+        error_html(state, status)
+    } else {
+        error_answer(status)
+    };
+    // the headers the other layers added (security headers, the session cookie, `Allow`)
+    for (name, value) in response.headers() {
+        if name != header::CONTENT_TYPE && name != header::CONTENT_LENGTH {
+            answer.headers_mut().insert(name.clone(), value.clone());
+        }
+    }
+    answer
+}
+
+/// Renders a template as an answer of the server itself, which is never cached.
+fn render(
+    state: &AppState,
+    template: &str,
+    model: serde_json::Map<String, serde_json::Value>,
+) -> Response {
+    (no_cache_headers(), render_html(state, template, model)).into_response()
 }
 
 /// Renders a template, turning failures into a plain error response (and a log line).
-fn render(
+fn render_html(
     state: &AppState,
     template: &str,
     model: serde_json::Map<String, serde_json::Value>,
 ) -> Response {
     let value = TemplateValue::from_serialize(serde_json::Value::Object(model));
     match state.templates.render(template, value) {
-        Ok(html) => (no_cache_headers(), Html(html)).into_response(),
+        Ok(html) => Html(html).into_response(),
         Err(error) => {
             tracing::error!("cannot render {template}: {error}");
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error\n").into_response()

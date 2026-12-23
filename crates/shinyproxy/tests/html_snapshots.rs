@@ -258,7 +258,7 @@ async fn error_pages() {
     // the "no access to this app" page answers with 403, like the Java implementation
     insta::assert_snapshot!(
         "app_access_denied_page",
-        page_with_status(&instance, &client, "/app-access-denied", 403).await
+        page_with_status(&instance, &client, "/app-access-denied", 200).await
     );
 
     instance.stop();

@@ -120,7 +120,7 @@ expression: html
                             <td>
                                 <b>Implementation</b>
                             </td>
-                            <td class="admin-monospace">Rust implementation (compatible with ShinyProxy 3.2.4)</td>
+                            <td class="admin-monospace">Rust implementation (compatible with ShinyProxy 3.2.6)</td>
                         </tr>
                         <tr>
                             <td>

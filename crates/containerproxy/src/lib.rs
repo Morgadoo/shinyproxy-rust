@@ -55,7 +55,7 @@ pub mod util;
 pub mod web;
 
 /// Version of the Java implementation this port aims to be compatible with.
-pub const COMPATIBLE_WITH_JAVA_VERSION: &str = "3.2.4";
+pub const COMPATIBLE_WITH_JAVA_VERSION: &str = "3.2.6";
 
 /// Version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -67,6 +67,6 @@ mod tests {
     #[test]
     fn exposes_versions() {
         assert!(!VERSION.is_empty());
-        assert_eq!(COMPATIBLE_WITH_JAVA_VERSION, "3.2.4");
+        assert_eq!(COMPATIBLE_WITH_JAVA_VERSION, "3.2.6");
     }
 }

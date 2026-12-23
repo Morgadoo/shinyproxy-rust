@@ -122,6 +122,13 @@ async fn main() -> anyhow::Result<()> {
         start_management_server(&state, &management_address).await;
     }
 
+    // every connection needs a file descriptor (a proxied one two), and the default limit of a process is often
+    // 1024; the JVM raises it as well
+    match rlimit::increase_nofile_limit(u64::MAX) {
+        Ok(limit) => tracing::info!("Up to {limit} files and connections can be open"),
+        Err(error) => tracing::warn!("cannot raise the limit of open files: {error}"),
+    }
+
     let mut app = shinyproxy::web::server::build(state.clone());
     if shared_port {
         app = shinyproxy::web::server::with_actuator(app, state.clone());

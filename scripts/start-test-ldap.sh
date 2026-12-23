@@ -87,7 +87,20 @@ member: uid=jack,ou=people,dc=example,dc=com
 LDIF
 
 docker cp "$seed" "$name:/tmp/seed.ldif" >/dev/null
-docker exec "$name" ldapadd -x -H ldap://localhost -D "cn=admin,dc=example,dc=com" -w admin \
-    -f /tmp/seed.ldif >/dev/null
+# the container restarts its server once while it sets itself up, so the first attempts can fail; `-c` goes on
+# when an earlier attempt added a part of the entries already
+for attempt in $(seq 1 30); do
+    if docker exec "$name" ldapadd -c -x -H ldap://localhost -D "cn=admin,dc=example,dc=com" -w admin \
+        -f /tmp/seed.ldif >/dev/null 2>&1 ||
+        docker exec "$name" ldapsearch -x -H ldap://localhost -D "cn=admin,dc=example,dc=com" -w admin \
+            -b "cn=admins,ou=groups,dc=example,dc=com" 2>/dev/null | grep -q '^member:'; then
+        break
+    fi
+    if [[ "$attempt" == 30 ]]; then
+        echo "error: the directory does not accept the entries" >&2
+        exit 1
+    fi
+    sleep 1
+done
 
 echo "the directory is available on ldap://127.0.0.1:$port/dc=example,dc=com"

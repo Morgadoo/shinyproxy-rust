@@ -37,6 +37,7 @@ use serde_json::Value;
 
 use super::schema::{KeyKind, Schema};
 use super::tree;
+use crate::util::{sha1_of_value, sha1_of_yaml};
 
 /// Name of the configuration file, as in the Java implementation.
 pub const CONFIG_FILENAME: &str = "application.yml";
@@ -82,8 +83,11 @@ pub struct RawConfig {
     /// Merged tree (file + profiles + environment + command line, placeholders resolved).
     pub tree: Value,
     /// Tree of the configuration file only, without profiles or overrides and with placeholders left
-    /// untouched. The instance id is a hash of this tree, exactly like in the Java implementation.
+    /// untouched.
     pub file_tree: Option<Value>,
+    /// The hash of the configuration file that identifies this configuration (the instance id), exactly like
+    /// in the Java implementation; absent when there is no configuration file.
+    pub file_hash: Option<String>,
     /// Path of the configuration file that was loaded, if any.
     pub path: Option<PathBuf>,
     /// Active profiles.
@@ -194,17 +198,19 @@ pub fn load(schema: &Schema, options: &LoadOptions) -> Result<RawConfig, ConfigE
 
     // 2. parse it (or fall back to the demo configuration)
     let mut profiles: Vec<String> = Vec::new();
-    let (file_tree, path) = match &config_path {
+    let (file_tree, file_hash, path) = match &config_path {
         Some(path) => {
             let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
                 path: path.clone(),
                 source,
             })?;
-            (Some(parse_yaml(path, &text)?), Some(path.clone()))
+            let tree = parse_yaml(path, &text)?;
+            let hash = sha1_of_yaml(&text).unwrap_or_else(|| sha1_of_value(&tree));
+            (Some(tree), Some(hash), Some(path.clone()))
         }
         None => {
             profiles.push(DEMO_PROFILE.to_string());
-            (None, None)
+            (None, None, None)
         }
     };
 
@@ -273,6 +279,7 @@ pub fn load(schema: &Schema, options: &LoadOptions) -> Result<RawConfig, ConfigE
     Ok(RawConfig {
         tree: merged,
         file_tree,
+        file_hash,
         path,
         profiles,
         unknown_properties,

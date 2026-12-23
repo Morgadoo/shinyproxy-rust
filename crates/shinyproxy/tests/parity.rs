@@ -19,9 +19,9 @@
  * along with this program.  If not, see <http://www.apache.org/licenses/>
  */
 
-//! Parity with the Java ShinyProxy 3.2.4, checked by `cargo test` without a JVM.
+//! Parity with the Java ShinyProxy 3.2.6, checked by `cargo test` without a JVM.
 //!
-//! `crates/shinyproxy/tests/fixtures/parity/java-3.2.4.json` holds the answers the Java implementation gave to
+//! `crates/shinyproxy/tests/fixtures/parity/java-3.2.6.json` holds the answers the Java implementation gave to
 //! every scenario in `shinyproxy::parity::SCENARIOS` (recorded with
 //! `cargo run -p shinyproxy --example record-parity`, see `docs/TESTING.md`). This test asks the same
 //! questions of this implementation, normalises the answers the same way and compares them.
@@ -42,7 +42,7 @@ use shinyproxy::parity::{
 };
 
 fn fixture_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parity/java-3.2.4.json")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parity/java-3.2.6.json")
 }
 
 /// The recorded answers of the Java implementation.
