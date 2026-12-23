@@ -73,5 +73,7 @@ fn main() {
         })
         .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=SHINYPROXY_BUILD_TIMESTAMP={built}");
+    // (HEAD only names the branch; its log changes with every commit)
     println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-changed=../../.git/logs/HEAD");
 }

@@ -63,8 +63,8 @@ async fn start_provider(
     userinfo: serde_json::Value,
 ) -> (String, Provider, tokio::task::JoinHandle<()>) {
     // a fresh RSA key per test run
-    let key = rsa::RsaPrivateKey::new(&mut rand_old::thread_rng(), 2048).expect("rsa key");
-    let public = rsa::RsaPublicKey::from(&key);
+    let key = rsa::PrivateKey::new(&mut rand_rsa::rng(), 2048).expect("rsa key");
+    let public = rsa::PublicKey::from(&key);
     let pem = rsa::pkcs1::EncodeRsaPrivateKey::to_pkcs1_pem(&key, rsa::pkcs8::LineEnding::LF)
         .expect("pem");
     let encoding_key =
@@ -72,9 +72,18 @@ async fn start_provider(
 
     use base64::Engine;
     use rsa::traits::PublicKeyParts;
-    let modulus = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.n().to_bytes_be());
-    let exponent =
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.e().to_bytes_be());
+    // the numbers of a JWK have no leading zeros
+    let unpadded = |bytes: &[u8]| -> Vec<u8> {
+        bytes
+            .iter()
+            .copied()
+            .skip_while(|byte| *byte == 0)
+            .collect()
+    };
+    let modulus = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(unpadded(&public.n().to_be_bytes()));
+    let exponent = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(unpadded(&public.e().to_be_bytes()));
     let jwks = serde_json::json!({
         "keys": [{
             "kty": "RSA",

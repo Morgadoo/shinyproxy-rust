@@ -28,6 +28,7 @@ before it was fixed; the ones marked with ⚔ were also carried out against the 
 | 16 | **Low** | `Upgrade: h2c` was forwarded; an app that supports it would take requests ShinyProxy does not see. | Only `websocket` is. |
 | 17 | **Low** | A Docker container that was created but did not start stayed behind, with its ports. The names of anonymous users had 48 random bits. The time zone could be 2 MB of any text. | Removed; 128 bits; checked. |
 | 18 | Supply chain | `cargo build ... \|\| true` in the `Dockerfile` hid a failed build. The actions of the CI were referenced by tags, which their owners can move. | The build fails, and the actions are pinned to commits. |
+| 19 | Supply chain | The lock file had 24 advisories in 11 crates, published since the first review: among them two XSS in `ammonia` (which cleans the descriptions of apps), eleven in the mail client, and an authorization bypass in `jsonwebtoken`. The Marvin attack in `rsa`, accepted until now, has a fix. | All updated (`sqlx` 0.9, `jsonwebtoken` 12, `kube` 5, ...); no vulnerability is accepted any more. |
 
 Measured on the same machine, one attacking client:
 

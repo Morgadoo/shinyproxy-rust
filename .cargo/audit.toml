@@ -4,14 +4,11 @@
 
 [advisories]
 ignore = [
-    # RSA (via sqlx-mysql): the Marvin attack is a timing sidechannel in RSA decryption. There is no fixed
-    # release of the `rsa` crate. It is only reachable through the RSA based authentication handshake of
-    # MySQL, which ShinyProxy uses when `proxy.usage-stats-url` points at a MySQL database; dropping it would
-    # mean dropping MySQL support for the usage statistics.
-    "RUSTSEC-2023-0071",
-    # `backoff`, `instant` and `rustls-pemfile` are unmaintained (not vulnerable) and come from the Kubernetes
-    # and AWS clients; they disappear when those crates update.
-    "RUSTSEC-2025-0012",
-    "RUSTSEC-2024-0384",
+    # Unmaintained, not vulnerable, and without a release to update to. They come from other crates and disappear
+    # when those update: `rustls-pemfile` (Docker client), `pin-utils` (AWS client), `chrono` (SQL drivers) and
+    # `unsafe-libyaml` (the YAML parser of the configuration, which only reads files of the administrator).
     "RUSTSEC-2025-0134",
+    "RUSTSEC-2026-0441",
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2024-0449",
 ]

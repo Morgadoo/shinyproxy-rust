@@ -395,17 +395,23 @@ impl SqlCollector {
             CollectorError::Setup(format!("cannot connect to {jdbc_url}: {error}"))
         })?;
 
-        sqlx::query(&create_table_statement(table, &attributes))
-            .execute(&pool)
-            .await
-            .map_err(|error| {
-                CollectorError::Setup(format!("cannot create the table {table}: {error}"))
-            })?;
+        sqlx::query(configured_names_only(create_table_statement(
+            table,
+            &attributes,
+        )))
+        .execute(&pool)
+        .await
+        .map_err(|error| {
+            CollectorError::Setup(format!("cannot create the table {table}: {error}"))
+        })?;
 
         // the extra columns of an existing table are added, as the Java collector does
         for attribute in &attributes {
             let statement = format!("alter table {table} add {attribute} text");
-            if let Err(error) = sqlx::query(&statement).execute(&pool).await {
+            if let Err(error) = sqlx::query(configured_names_only(statement))
+                .execute(&pool)
+                .await
+            {
                 tracing::debug!("column {attribute} of {table} exists already ({error})");
             }
         }
@@ -419,11 +425,17 @@ impl SqlCollector {
     }
 }
 
+/// Marks a statement as safe. The only text put into the statements of this collector is the name of the table and
+/// of the columns, which the administrator chose in the configuration; everything about a user is bound.
+fn configured_names_only(statement: String) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(statement)
+}
+
 #[async_trait::async_trait]
 impl StatCollector for SqlCollector {
     async fn write(&self, record: &UsageRecord) -> Result<(), String> {
         let statement = insert_statement(&self.table, &self.attributes, self.numbered_placeholders);
-        let mut query = sqlx::query(&statement)
+        let mut query = sqlx::query(configured_names_only(statement))
             // the timestamp is stored as the epoch millis of the event; a `timestamp` column accepts it
             // in SQLite and MySQL, and PostgreSQL receives the formatted value below
             .bind(record.event_time)

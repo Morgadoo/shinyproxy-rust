@@ -359,11 +359,8 @@ per request.
 
 ## Dependency advisories
 
-`cargo audit` runs in CI; the lock file is kept free of known vulnerabilities (the last update fixed
-advisories of `ammonia`, `rustls`, `rustls-webpki`, `webpki-roots`, `h2`, `quinn-proto` and `ctutils`). One advisory is accepted and documented in `.cargo/audit.toml`: the Marvin attack in
-the `rsa` crate (RUSTSEC-2023-0071), which has no fixed release and is only reachable through the RSA based
-authentication handshake of MySQL — that is, when `proxy.usage-stats-url` points at a MySQL database. Three
-unmaintained (not vulnerable) crates of the Kubernetes and AWS clients are accepted as well.
+`cargo audit` runs in CI and Dependabot watches the lock file. No known vulnerability is accepted; the only
+exceptions, in `.cargo/audit.toml`, are four crates that are unmaintained (not vulnerable) and come with others.
 
 ## Version scheme
 
