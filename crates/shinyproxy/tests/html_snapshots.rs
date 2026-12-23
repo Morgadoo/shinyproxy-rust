@@ -221,11 +221,14 @@ async fn admin_pages() {
     // the About page contains the build information of this binary, which changes with every build
     let html = page(&instance, &client, "/admin/about").await;
     let html = regex::Regex::new(
-        r#"(?m)^(\s*)<td class="admin-monospace">(?:0\.1\.0 \(compatible|--spring|\d+ (?:bytes|KB|MB|GB)).*$"#,
+        r#"(?m)^(\s*)<td class="admin-monospace">(?:\d+\.\d+\.\d+ \(compatible|--spring|\d+ (?:bytes|KB|MB|GB)).*$"#,
     )
     .expect("regex")
     .replace_all(&html, r#"$1<td class="admin-monospace">{build-information}</td>"#)
-    .to_string();
+    .replace(
+        concat!(">", env!("CARGO_PKG_VERSION"), "<"),
+        ">{version}<",
+    );
     insta::assert_snapshot!("admin_about_page", html);
     instance.stop();
 }
