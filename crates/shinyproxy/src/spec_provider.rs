@@ -27,9 +27,7 @@
 //!
 //! This mirrors `eu.openanalytics.shinyproxy.ShinyProxySpecProvider`.
 
-use std::collections::BTreeMap;
-
-use containerproxy::config::flex::{FlexBool, FlexI64, StringList};
+use containerproxy::config::flex::{FlexBool, FlexI64, StringList, StringMap};
 use containerproxy::config::Settings;
 use containerproxy::model::spec::{
     AccessControl, CacheHeadersMode, ContainerSpec, DockerDeviceRequest, DockerSwarmSecret,
@@ -163,7 +161,7 @@ pub struct ShinyProxySpecExtension {
     pub always_show_switch_instance: Option<bool>,
     pub track_app_url: Option<bool>,
     pub template_group: Option<String>,
-    pub template_properties: BTreeMap<String, String>,
+    pub template_properties: StringMap,
     pub support_mail_to_address: Option<String>,
     pub support_mail_subject: Option<String>,
     pub custom_app_details: Vec<CustomAppDetail>,
@@ -206,7 +204,7 @@ pub struct TemplateGroup {
     /// Identifier referenced by `template-group` of an app.
     pub id: String,
     /// Free form properties available in the templates.
-    pub properties: BTreeMap<String, String>,
+    pub properties: StringMap,
 }
 
 impl RawSpec {
@@ -330,8 +328,18 @@ impl RawSpec {
 }
 
 /// Deserializes an extension from the raw app definition, ignoring unknown fields.
+///
+/// A value of the wrong type makes the whole extension unusable. That must not go unnoticed: the app then runs
+/// without *any* of these settings.
 fn extension_value<T: serde::de::DeserializeOwned + Default + Serialize>(raw: &Value) -> Value {
-    let extension: T = serde_json::from_value(raw.clone()).unwrap_or_default();
+    let extension: T = serde_json::from_value(raw.clone()).unwrap_or_else(|error| {
+        let app = raw.get("id").and_then(Value::as_str).unwrap_or("unknown");
+        tracing::error!(
+            "Configuration error: a setting of app '{app}' has an invalid value, so it and the settings that \
+             belong to it are ignored: {error}"
+        );
+        T::default()
+    });
     serde_json::to_value(extension).unwrap_or(Value::Null)
 }
 
@@ -712,6 +720,58 @@ mod tests {
         assert!(ShinyProxySpecProvider::external(spec)
             .external_url
             .is_none());
+    }
+
+    #[test]
+    fn coerces_numeric_and_boolean_template_properties() {
+        let provider = provider(
+            "proxy:\n  template-groups:\n    - id: tools\n      properties:\n        display-name: Tools\n        order: 1\n  specs:\n    - id: app\n      container-image: img\n      shiny-force-full-reload: true\n      template-properties:\n        category: energy\n        type: shiny\n        icon: fa-bolt\n        startup-time: 20\n        featured: true\n",
+        );
+
+        let extension = ShinyProxySpecProvider::extension(provider.spec("app").expect("app"));
+        assert_eq!(extension.shiny_force_full_reload, Some(true));
+        assert_eq!(
+            extension
+                .template_properties
+                .get("category")
+                .map(String::as_str),
+            Some("energy")
+        );
+        assert_eq!(
+            extension
+                .template_properties
+                .get("type")
+                .map(String::as_str),
+            Some("shiny")
+        );
+        assert_eq!(
+            extension
+                .template_properties
+                .get("icon")
+                .map(String::as_str),
+            Some("fa-bolt")
+        );
+        assert_eq!(
+            extension
+                .template_properties
+                .get("startup-time")
+                .map(String::as_str),
+            Some("20")
+        );
+        assert_eq!(
+            extension
+                .template_properties
+                .get("featured")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            provider.template_groups()[0]
+                .properties
+                .get("order")
+                .map(String::as_str),
+            Some("1")
+        );
     }
 
     #[test]

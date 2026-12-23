@@ -170,7 +170,18 @@ pub fn prepare_model(
     let max_instances = state.max_instances(user);
     model.insert("appMaxInstances".into(), json!(max_instances));
 
-    let apps: Vec<Value> = accessible.iter().map(|spec| app_value(spec)).collect();
+    // reading an extension means deserializing it, so every app is only read once
+    let template_properties: Map<String, Value> = accessible
+        .iter()
+        .map(|spec| {
+            let extension = ShinyProxySpecProvider::extension(spec);
+            (spec.id.clone(), json!(extension.template_properties))
+        })
+        .collect();
+    let apps: Vec<Value> = accessible
+        .iter()
+        .map(|spec| app_value(spec, &template_properties))
+        .collect();
     let app_ids: Vec<String> = accessible.iter().map(|spec| spec.id.clone()).collect();
     model.insert("apps".into(), json!(apps));
     model.insert("appIds".into(), json!(app_ids));
@@ -213,33 +224,45 @@ pub fn prepare_model(
     );
 
     // grouping
-    let (grouped, ungrouped, groups) = group_apps(state, &accessible);
+    let (grouped, ungrouped, groups) = group_apps(state, &accessible, &template_properties);
     model.insert("groupedApps".into(), grouped);
     model.insert("ungroupedApps".into(), ungrouped);
     model.insert("templateGroups".into(), groups);
+    model.insert(
+        "templateProperties".into(),
+        Value::Object(template_properties),
+    );
 
     model
 }
 
-fn app_value(spec: &ProxySpec) -> Value {
+fn app_value(spec: &ProxySpec, template_properties: &Map<String, Value>) -> Value {
     json!({
         "id": spec.id,
         "displayName": spec.display_name,
         "description": spec.description,
+        "templateProperties": template_properties.get(&spec.id),
     })
 }
 
 /// Groups the apps according to the configured template groups (`Thymeleaf.groupApps`).
-fn group_apps(state: &AppState, apps: &[&ProxySpec]) -> (Value, Value, Value) {
+fn group_apps(
+    state: &AppState,
+    apps: &[&ProxySpec],
+    template_properties: &Map<String, Value>,
+) -> (Value, Value, Value) {
     let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut ungrouped: Vec<Value> = Vec::new();
 
     for spec in apps {
         match ShinyProxySpecProvider::extension(spec).template_group {
             Some(group) if !group.is_empty() => {
-                grouped.entry(group).or_default().push(app_value(spec));
+                grouped
+                    .entry(group)
+                    .or_default()
+                    .push(app_value(spec, template_properties));
             }
-            _ => ungrouped.push(app_value(spec)),
+            _ => ungrouped.push(app_value(spec, template_properties)),
         }
     }
 
@@ -315,6 +338,61 @@ mod tests {
         );
         assert_eq!(model["ungroupedApps"].as_array().map(Vec::len), Some(1));
         assert_eq!(model["templateGroups"].as_array().map(Vec::len), Some(0));
+        assert_eq!(
+            model["templateProperties"]["01_hello"],
+            json!({}),
+            "apps without template-properties expose an empty map"
+        );
+        assert_eq!(
+            model["apps"][0]["templateProperties"],
+            json!({}),
+            "app objects include templateProperties"
+        );
+    }
+
+    #[tokio::test]
+    async fn exposes_template_properties_on_the_index_model() {
+        let state = build_state(
+            "proxy:\n  authentication: none\n  specs:\n    - id: my-app\n      display-name: My Application\n      description: Application description\n      container-image: img\n      template-properties:\n        category: energy\n        type: shiny\n        icon: fa-bolt\n        startup-time: 20\n",
+        )
+        .await;
+        let model = prepare_model(&state, Page::Index, None, false);
+
+        assert_eq!(
+            model["templateProperties"]["my-app"]["category"],
+            json!("energy")
+        );
+        assert_eq!(
+            model["templateProperties"]["my-app"]["type"],
+            json!("shiny")
+        );
+        assert_eq!(
+            model["templateProperties"]["my-app"]["icon"],
+            json!("fa-bolt")
+        );
+        assert_eq!(
+            model["templateProperties"]["my-app"]["startup-time"],
+            json!("20")
+        );
+        assert_eq!(
+            model["apps"][0]["templateProperties"]["category"],
+            json!("energy")
+        );
+        assert_eq!(
+            model["ungroupedApps"][0]["templateProperties"]["icon"],
+            json!("fa-bolt")
+        );
+
+        // custom MiniJinja templates can read the properties the same way Java templates use
+        // `@thymeleaf.getTemplateProperty`, including the optional default argument
+        let html = state
+            .templates
+            .render_string(
+                "{{ get_template_property('my-app', 'category') }}|{{ getTemplateProperty('my-app', 'icon') }}|{{ templateProperties['my-app']['type'] }}|{{ apps[0].templateProperties['startup-time'] }}|{{ get_template_property('my-app', 'missing', 'fallback') }}",
+                minijinja::Value::from_serialize(serde_json::Value::Object(model)),
+            )
+            .expect("renders");
+        assert_eq!(html, "energy|fa-bolt|shiny|20|fallback");
     }
 
     #[tokio::test]
