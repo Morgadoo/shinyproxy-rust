@@ -75,6 +75,8 @@ pub struct ProxyService {
     settings: Arc<Settings>,
     store: Arc<dyn ProxyStore>,
     heartbeats: Arc<dyn HeartbeatStore>,
+    /// Held while a proxy is created that counts towards a limit of the server or the app.
+    capacity: std::sync::Mutex<()>,
     backend: Arc<dyn ContainerBackend>,
     runtime_values: RuntimeValueService,
     events: EventBus,
@@ -112,6 +114,7 @@ impl ProxyService {
             settings,
             store,
             heartbeats,
+            capacity: std::sync::Mutex::default(),
             backend,
             runtime_values,
             events,
@@ -174,14 +177,19 @@ impl ProxyService {
         self.store.proxy(proxy_id)
     }
 
-    /// The proxy with the given id, shared instead of copied (the lookup of the data plane).
-    pub fn proxy_ref(&self, proxy_id: &str) -> Option<Arc<Proxy>> {
-        self.store.proxy_ref(proxy_id)
+    /// The proxy with the given id, shared instead of copied (for the requests, see [`ProxyStore`]).
+    pub async fn shared_proxy(&self, proxy_id: &str) -> Option<Arc<Proxy>> {
+        self.store.shared_proxy(proxy_id).await
+    }
+
+    /// The proxies of a user, shared instead of copied.
+    pub async fn shared_user_proxies(&self, user_id: &str) -> Vec<Arc<Proxy>> {
+        self.store.shared_user_proxies(user_id).await
     }
 
     /// The proxy of a user whose target id matches, shared instead of copied.
-    pub fn find_user_proxy_by_target(&self, user_id: &str, target_id: &str) -> Option<Arc<Proxy>> {
-        self.store.find_user_proxy_by_target(user_id, target_id)
+    pub async fn user_proxy_by_target(&self, user_id: &str, target_id: &str) -> Option<Arc<Proxy>> {
+        self.store.user_proxy_by_target(user_id, target_id).await
     }
 
     /// The proxies of a user.
@@ -222,8 +230,6 @@ impl ProxyService {
         spec: &ProxySpec,
         runtime_values: Vec<RuntimeValue>,
     ) -> Result<Proxy, StartError> {
-        self.validate_capacity(spec)?;
-
         let mut proxy = Proxy::new(proxy_id, ProxyStatus::New);
         proxy.user_id = Some(user.user_id.clone());
         proxy.spec_id = Some(spec.id.clone());
@@ -234,6 +240,12 @@ impl ProxyService {
             proxy.add_runtime_value(value, false);
         }
 
+        // the check and the creation are one step, so that parallel starts of many users cannot exceed the
+        // limit (between the servers of a realm it stays best effort)
+        let _limited = (self.settings.proxy.max_total_instances() >= 0
+            || spec.max_total_instances >= 0)
+            .then(|| self.capacity.lock().unwrap_or_else(|lock| lock.into_inner()));
+        self.validate_capacity(spec)?;
         self.actions_in_progress.insert(proxy.id.clone(), ());
         self.store.add_proxy(&proxy);
         Ok(proxy)

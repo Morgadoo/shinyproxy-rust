@@ -104,9 +104,10 @@ pub async fn proxies(
     let Some(user) = user else { return forbidden() };
     let proxies: Vec<serde_json::Value> = state
         .proxies
-        .user_proxies(&user.id)
+        .shared_user_proxies(&user.id)
+        .await
         .iter()
-        .map(Proxy::api_json)
+        .map(|proxy| proxy.api_json())
         .collect();
     success(json!(proxies))
 }
@@ -117,7 +118,7 @@ pub async fn proxy(
     axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
     Path(proxy_id): Path<String>,
 ) -> Response {
-    match state.proxies.proxy(&proxy_id) {
+    match state.proxies.shared_proxy(&proxy_id).await {
         Some(proxy) if is_owner(&state, user.as_ref(), &proxy) => success(proxy.api_json()),
         _ => forbidden(),
     }
@@ -173,7 +174,7 @@ pub async fn proxy_status(
         }
     }
 
-    match state.proxies.proxy(&proxy_id) {
+    match state.proxies.shared_proxy(&proxy_id).await {
         Some(proxy) => success(proxy.api_json()),
         None => success(stopped_proxy(&proxy_id)),
     }

@@ -95,7 +95,7 @@ pub async fn app_page(
     }
 
     let spec = state.specs.spec(&app_name).cloned();
-    let proxy = find_user_proxy(&state, user.as_ref(), &app_name, &instance);
+    let proxy = find_user_proxy(&state, user.as_ref(), &app_name, &instance).await;
 
     // no access (or no such app) and no running app
     let Some(spec) = spec.filter(|spec| state.can_access(user.as_ref(), spec)) else {
@@ -147,7 +147,7 @@ fn render_app_page(
     app_name: &str,
     instance: &str,
     spec: Option<&ProxySpec>,
-    proxy: Option<Proxy>,
+    proxy: Option<Arc<Proxy>>,
     sub_path: &str,
     query: &HashMap<String, String>,
 ) -> Response {
@@ -369,7 +369,10 @@ pub async fn start_app(
 
     // the checks and the creation of the proxy are one step, so parallel starts cannot pass them all
     let start_guard = state.lock_starts(&user.id).await;
-    if find_user_proxy(&state, Some(&user), &spec_id, &instance).is_some() {
+    if find_user_proxy(&state, Some(&user), &spec_id, &instance)
+        .await
+        .is_some()
+    {
         return api_fail("You already have an instance of this app with the given name");
     }
 
@@ -581,8 +584,8 @@ pub async fn app_proxy(
                 .map(|(_, value)| value.to_string())
         });
     let proxy = match override_id {
-        Some(proxy_id) => state.proxies.proxy_ref(&proxy_id),
-        None => find_proxy_by_target(&state, user.as_ref(), target_id),
+        Some(proxy_id) => state.proxies.shared_proxy(&proxy_id).await,
+        None => find_proxy_by_target(&state, user.as_ref(), target_id).await,
     };
 
     let Some(proxy) = proxy else {
@@ -821,13 +824,13 @@ pub async fn app_direct(
         return forbidden_document();
     };
 
-    let mut proxy = find_user_proxy(&state, Some(&user), &info.app_name, &info.app_instance);
+    let mut proxy = find_user_proxy(&state, Some(&user), &info.app_name, &info.app_instance).await;
     // every request of the app passes here, so the lock is only taken when the app has to be started;
     // a request that waited for it looks again, another one may just have started the app
     let mut start_guard = None;
     if proxy.is_none() {
         start_guard = Some(state.lock_starts(&user.id).await);
-        proxy = find_user_proxy(&state, Some(&user), &info.app_name, &info.app_instance);
+        proxy = find_user_proxy(&state, Some(&user), &info.app_name, &info.app_instance).await;
         if proxy.is_some() {
             start_guard = None;
         }
@@ -888,7 +891,7 @@ pub async fn app_direct(
         {
             Ok(started) => {
                 state.router.add_mappings(&started);
-                proxy = Some(started);
+                proxy = Some(Arc::new(started));
             }
             Err(error) => {
                 return (
@@ -924,13 +927,13 @@ pub async fn app_direct(
 }
 
 /// Waits until a proxy is up, giving up after ten minutes (as in `AppDirectController`).
-async fn wait_until_up(state: &Arc<AppState>, proxy: &Proxy) -> Option<Proxy> {
+async fn wait_until_up(state: &Arc<AppState>, proxy: &Arc<Proxy>) -> Option<Arc<Proxy>> {
     if proxy.status == ProxyStatus::Up {
         return Some(proxy.clone());
     }
     for _ in 0..600 {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        match state.proxies.proxy(&proxy.id) {
+        match state.proxies.shared_proxy(&proxy.id).await {
             Some(current) if current.status == ProxyStatus::Up => return Some(current),
             Some(current) if current.status == ProxyStatus::New => continue,
             _ => return None,
@@ -958,7 +961,7 @@ pub async fn api_route(
         None => (rest.to_string(), String::new()),
     };
 
-    let Some(proxy) = find_proxy_by_target(&state, user.as_ref(), &target_id) else {
+    let Some(proxy) = find_proxy_by_target(&state, user.as_ref(), &target_id).await else {
         return forbidden_document();
     };
     if proxy.status.is_unavailable() {
@@ -1071,7 +1074,7 @@ pub async fn heartbeat(
     axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
     Path(proxy_id): Path<String>,
 ) -> Response {
-    let Some(proxy) = owned_available_proxy(&state, user.as_ref(), &proxy_id) else {
+    let Some(proxy) = owned_available_proxy(&state, user.as_ref(), &proxy_id).await else {
         return app_stopped_api_response();
     };
     state.heartbeats.update(&proxy.id, now_millis());
@@ -1088,7 +1091,7 @@ pub async fn heartbeat_info(
     axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
     Path(proxy_id): Path<String>,
 ) -> Response {
-    let Some(proxy) = owned_available_proxy(&state, user.as_ref(), &proxy_id) else {
+    let Some(proxy) = owned_available_proxy(&state, user.as_ref(), &proxy_id).await else {
         return app_stopped_api_response();
     };
     let last_heartbeat = state.heartbeats.get(&proxy.id);
@@ -1106,42 +1109,47 @@ pub async fn heartbeat_info(
 }
 
 /// The proxy of a user with the given app name and instance.
-pub fn find_user_proxy(
+pub async fn find_user_proxy(
     state: &AppState,
     user: Option<&AuthenticatedUser>,
     app_name: &str,
     instance: &str,
-) -> Option<Proxy> {
+) -> Option<Arc<Proxy>> {
     let user = user?;
     state
         .proxies
-        .user_proxies_by_spec(&user.id, app_name)
+        .shared_user_proxies(&user.id)
+        .await
         .into_iter()
         .find(|proxy| {
-            proxy
-                .runtime_value(&APP_INSTANCE)
-                .is_some_and(|value| value == instance)
+            proxy.spec_id.as_deref() == Some(app_name)
+                && proxy
+                    .runtime_value(&APP_INSTANCE)
+                    .is_some_and(|value| value == instance)
         })
 }
 
 /// The proxy of a user with the given target id.
-fn find_proxy_by_target(
+async fn find_proxy_by_target(
     state: &AppState,
     user: Option<&AuthenticatedUser>,
     target_id: &str,
-) -> Option<std::sync::Arc<Proxy>> {
+) -> Option<Arc<Proxy>> {
     let user = user?;
     // shared instead of copied: this runs on every request an app receives
-    state.proxies.find_user_proxy_by_target(&user.id, target_id)
+    state
+        .proxies
+        .user_proxy_by_target(&user.id, target_id)
+        .await
 }
 
 /// A proxy of the user that is currently available.
-fn owned_available_proxy(
+async fn owned_available_proxy(
     state: &AppState,
     user: Option<&AuthenticatedUser>,
     proxy_id: &str,
-) -> Option<Proxy> {
-    let proxy = state.proxies.proxy(proxy_id)?;
+) -> Option<Arc<Proxy>> {
+    let proxy = state.proxies.shared_proxy(proxy_id).await?;
     if proxy.status.is_unavailable() || !is_owner(state, user, &proxy) {
         return None;
     }

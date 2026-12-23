@@ -24,11 +24,14 @@
 //! With `proxy.store-mode: None` (the default) proxies live in memory; with `Redis` they are shared
 //! between ShinyProxy servers (P12). The traits mirror `IProxyStore` and `IHeartbeatStore`.
 
+use std::sync::Arc;
+
 pub mod memory;
 
 use crate::model::proxy::Proxy;
 
 pub mod redis;
+mod redis_connection;
 
 pub use memory::{MemoryHeartbeatStore, MemoryProxyStore};
 pub use redis::{
@@ -37,6 +40,7 @@ pub use redis::{
 };
 
 /// Keeps track of the running proxies.
+#[async_trait::async_trait]
 pub trait ProxyStore: Send + Sync + std::fmt::Debug {
     /// All proxies, in no particular order.
     fn all_proxies(&self) -> Vec<Proxy>;
@@ -53,26 +57,17 @@ pub trait ProxyStore: Send + Sync + std::fmt::Debug {
     /// The proxy with the given id.
     fn proxy(&self, proxy_id: &str) -> Option<Proxy>;
 
-    /// The proxy with the given id, shared instead of copied.
-    ///
-    /// The data plane looks a proxy up on *every* request; copying one means cloning its runtime values
-    /// (two maps full of JSON documents), which showed up as roughly a tenth of the CPU of the proxy path.
-    /// The in-memory store hands out its `Arc` directly; other stores fall back to a copy.
-    fn proxy_ref(&self, proxy_id: &str) -> Option<std::sync::Arc<Proxy>> {
-        self.proxy(proxy_id).map(std::sync::Arc::new)
-    }
+    // The lookups below are the ones the requests make. They must not depend on the number of running apps,
+    // copy a proxy (which means cloning two maps full of JSON documents) or block the thread.
 
-    /// The proxy of a user whose target id matches, shared instead of copied (the data plane's lookup).
-    fn find_user_proxy_by_target(
-        &self,
-        user_id: &str,
-        target_id: &str,
-    ) -> Option<std::sync::Arc<Proxy>> {
-        self.user_proxies(user_id)
-            .into_iter()
-            .find(|proxy| proxy.target_id() == target_id)
-            .map(std::sync::Arc::new)
-    }
+    /// The proxy with the given id.
+    async fn shared_proxy(&self, proxy_id: &str) -> Option<Arc<Proxy>>;
+
+    /// The proxies owned by the given user.
+    async fn shared_user_proxies(&self, user_id: &str) -> Vec<Arc<Proxy>>;
+
+    /// The proxy of a user whose target id matches (made for every request an app receives).
+    async fn user_proxy_by_target(&self, user_id: &str, target_id: &str) -> Option<Arc<Proxy>>;
 
     /// The proxies owned by the given user.
     fn user_proxies(&self, user_id: &str) -> Vec<Proxy>;

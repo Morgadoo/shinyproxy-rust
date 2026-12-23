@@ -33,6 +33,7 @@ use containerproxy::model::runtime_value::{
     PORT_MAPPINGS, PROXIED_APP, PROXY_ID, PROXY_SPEC_ID, PUBLIC_PATH, TARGET_ID, USER_GROUPS,
     USER_ID,
 };
+use containerproxy::store::{MemoryProxyStore, ProxyStore};
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 
 /// A configuration of the size a real deployment has (ten apps, several users, a full docker block).
@@ -234,8 +235,36 @@ fn headers(criterion: &mut Criterion) {
     });
 }
 
+/// The lookup every request to an app makes; it may not depend on the number of running apps.
+fn proxy_lookup(criterion: &mut Criterion) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let mut group = criterion.benchmark_group("proxy_lookup");
+    for running in [1, 100, 5000] {
+        let store = MemoryProxyStore::new(true);
+        for index in 0..running {
+            let mut proxy = example_proxy();
+            proxy.id = format!("proxy-{index}");
+            proxy.target_id = Some(proxy.id.clone());
+            proxy.user_id = Some(format!("user{index}"));
+            store.add_proxy(&proxy);
+        }
+        let user = format!("user{}", running / 2);
+        let target = format!("proxy-{}", running / 2);
+        group.bench_function(format!("{running}_running_apps"), |bencher| {
+            bencher.iter(|| {
+                let found = runtime.block_on(store.user_proxy_by_target(&user, &target));
+                criterion::black_box(found.expect("the proxy"))
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    proxy_lookup,
     configuration,
     instance_id,
     runtime_values,
