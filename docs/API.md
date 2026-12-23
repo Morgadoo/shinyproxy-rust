@@ -16,9 +16,9 @@ Everything the web page does can be done with a few JSON requests: find an app, 
 | --- | --- | --- |
 | 200, 201 | Done (201: an app was started) | |
 | 400 | The request is wrong, or a limit is reached; `data` says which | Do not repeat it unchanged |
-| 403 | No access, or there is no such app: the answer does not tell which | Ask the user |
+| 403 | No access, or there is no such app: the answer does not tell which. Below `/api/route/{id}/` also when the app was stopped | See with `GET /api/proxy` whether it still runs, otherwise ask the user |
 | 410 `shinyproxy_authentication_required` | The credentials are missing or wrong | Do not repeat it: failed logins are limited |
-| 410 `app_stopped_or_non_existent` | The app does not run (any more) | Start it again |
+| 410 `app_stopped_or_non_existent` | The app does not run (any more); from `/heartbeat/{id}` and `/app_proxy/{id}/` | Start it again |
 | 429 | Too many logins or starts | Wait for the seconds in `Retry-After` |
 | 503 `app_crashed` | The app does not answer and was stopped | Start it again, once |
 

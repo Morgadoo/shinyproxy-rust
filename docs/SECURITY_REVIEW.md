@@ -34,9 +34,9 @@ Measured on the same machine, one attacking client:
 
 | Attack | Before | After |
 | --- | --- | --- |
-| Memory after 160 000 requests without a cookie | 586 MB, still growing | 223 MB, at its limit |
+| Memory after 160 000 requests without a cookie | 586 MB, still growing | 221 MB, at its limit |
 | Passwords checked per second (64 connections, bcrypt) | 60, on all 4 cores | 10 in total, then 429 |
-| Login page for others meanwhile (p50) | 12.2 ms | 1.2 ms |
+| Login page for others meanwhile (p50) | 12.2 ms | 1.4 ms |
 | Silent and slow connections still open after 34 s | 150 of 200 | 0 of 200 |
 
 **Open**, because they need a decision or a change in the deployment:

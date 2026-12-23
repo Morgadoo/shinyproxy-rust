@@ -340,9 +340,9 @@ connection for each of them; now the requests of a server share one. Measured wi
 
 | Measurement | Before | After |
 | --- | --- | --- |
-| Proxy requests per second, 32 / 128 connections | 440 / 456 | 4 186 / 7 939 |
-| Proxy latency p99, 32 / 128 connections | 108 / 519 ms | 11 / 27 ms |
-| JSON API requests per second, 32 / 128 connections | 750 / 752 | 4 076 / 11 266 |
+| Proxy requests per second, 32 / 128 connections | 444 / 458 | 4 881 / 9 626 |
+| Proxy latency p99, 32 / 128 connections | 108 / 536 ms | 9 / 21 ms |
+| JSON API requests per second, 32 / 128 connections | 735 / 744 | 4 216 / 12 119 |
 | Connections to Redis for ten seconds of load | 14 300 | 1 |
 
 Redis stays the only truth: the document of an app is read for every request (and only parsed when it changed), so
