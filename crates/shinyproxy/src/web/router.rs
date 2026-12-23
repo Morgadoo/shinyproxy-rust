@@ -40,7 +40,7 @@ use minijinja::Value as TemplateValue;
 use tower_sessions::Session;
 
 use super::model::{prepare_model, Page};
-use super::protection::{read_own_bodies, too_many_requests, ClientAddress};
+use super::protection::{is_app_path, too_many_requests, with_own_body, ClientAddress};
 use super::state::AppState;
 
 /// Builds the router of the ShinyProxy user interface.
@@ -172,16 +172,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     routes
         .fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(
-            context.clone(),
-            read_own_bodies,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             authorize,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            error_pages,
         ))
         // runs before authorization, so that no request is served while apps are being recovered
         .layer(axum::middleware::from_fn_with_state(
@@ -297,15 +289,29 @@ pub struct CurrentUser(pub Option<AuthenticatedUser>);
 #[derive(Debug, Clone, Copy)]
 pub struct CredentialsInHeader;
 
-/// Authorization middleware, mirroring the matcher order of the Java `WebSecurityConfig`.
+/// Everything around a request: who may do it, its body, and the page for an error.
+///
+/// One layer instead of three, because every layer costs a request to an app a few microseconds.
 async fn authorize(
     State(state): State<Arc<AppState>>,
+    session: Session,
+    request: Request,
+    next: Next,
+) -> Response {
+    let html = accepts_html(request.headers());
+    let response = authorized(&state, session, request, next).await;
+    error_pages(&state, html, response)
+}
+
+/// Checks the access to a path, mirroring the matcher order of the Java `WebSecurityConfig`, and handles it.
+async fn authorized(
+    state: &Arc<AppState>,
     session: Session,
     mut request: Request,
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
-    let path = strip_context_path(&state, &path);
+    let path = strip_context_path(state, &path);
 
     let mut data = SessionData::load(&session).await;
 
@@ -419,7 +425,7 @@ async fn authorize(
     if data.user.is_some()
         && state.openid.is_some()
         && refreshes_openid(&path)
-        && !super::oidc::refresh_if_needed(&state, &session, &mut data).await
+        && !super::oidc::refresh_if_needed(state, &session, &mut data).await
     {
         data.user = None;
         data.store(&session).await;
@@ -434,7 +440,7 @@ async fn authorize(
     // using a session keeps it alive: Spring Session writes `lastAccessedTime` on every request, while
     // `tower-sessions` only moves the expiry when the session is *modified*. Without this, a user that is
     // active for longer than `spring.session.timeout` would suddenly be logged out (found by the soak run).
-    keep_session_alive(&state, &session).await;
+    keep_session_alive(state, &session).await;
 
     let user = data.user.clone();
     // the session service counts the users that are logged in (`absolute_users_logged_in`) and those that
@@ -480,7 +486,7 @@ async fn authorize(
                     state.auth.login_redirect()
                 ))
             };
-            add_headers(&state, &path, &mut answer);
+            add_headers(state, &path, &mut answer);
             return answer;
         }
         if is_admin_path(&path) && !state.is_admin(user.as_ref()) {
@@ -499,13 +505,17 @@ async fn authorize(
             } else {
                 error_answer(StatusCode::FORBIDDEN)
             };
-            add_headers(&state, &path, &mut answer);
+            add_headers(state, &path, &mut answer);
             return answer;
         }
     }
 
-    let mut response = next.run(request).await;
-    add_headers(&state, &path, &mut response);
+    let mut response = if is_app_path(&path) {
+        next.run(request).await
+    } else {
+        with_own_body(request, next).await
+    };
+    add_headers(state, &path, &mut response);
     response
 }
 
@@ -1090,10 +1100,7 @@ fn error_html(state: &AppState, status: StatusCode) -> Response {
 /// Shows the errors of the server itself as a page to a browser (`ErrorController`, which has one handler that
 /// produces `text/html` and one that produces `application/json`; a client that accepts anything gets the
 /// document). The answers of the API and of the apps are never touched.
-async fn error_pages(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
-    let html = accepts_html(request.headers());
-    let response = next.run(request).await;
-
+fn error_pages(state: &AppState, html: bool, response: Response) -> Response {
     let extensions = response.extensions();
     let marked = extensions.get::<ErrorAnswer>().is_some();
     // the router answers a wrong method itself, without a body
@@ -1107,7 +1114,7 @@ async fn error_pages(State(state): State<Arc<AppState>>, request: Request, next:
 
     let status = response.status();
     let mut answer = if html {
-        error_html(&state, status)
+        error_html(state, status)
     } else {
         error_answer(status)
     };

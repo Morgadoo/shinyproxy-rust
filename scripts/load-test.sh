@@ -27,7 +27,7 @@
 #
 #   ./scripts/build-test-image.sh
 #   ./scripts/load-test.sh                     # this implementation
-#   ./scripts/load-test.sh /tmp/sp-java-build/target/shinyproxy-3.2.6-exec.jar   # the Java one
+#   ./scripts/load-test.sh /tmp/sp-java-build/target/shinyproxy-3.2.6.jar   # the Java one
 #
 # Environment: SP_LOAD_SECONDS (default 60), SP_LOAD_WEBSOCKETS (200), SP_LOAD_CONNECTIONS (32).
 

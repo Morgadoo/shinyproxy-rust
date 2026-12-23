@@ -39,7 +39,7 @@
 # Usage:
 #   ./scripts/build-test-image.sh                                  # the app image both servers start
 #   ./scripts/benchmark.sh                                         # this implementation only
-#   ./scripts/benchmark.sh /tmp/sp-java-build/target/shinyproxy-3.2.6-exec.jar   # both, with the comparison
+#   ./scripts/benchmark.sh /tmp/sp-java-build/target/shinyproxy-3.2.6.jar   # both, with the comparison
 #
 # The report is written to docs/generated/benchmark.md (override with $SP_BENCH_REPORT), the raw metrics to
 # $SP_BENCH_WORK/{rust,java}.metrics. Knobs: SP_BENCH_SECONDS (20), SP_BENCH_CONNECTIONS (32),
@@ -338,7 +338,7 @@ lines = [
 if java is None:
     lines += [
         "> Only this implementation was measured. Pass the Java jar to compare:",
-        "> `./scripts/benchmark.sh /path/to/shinyproxy-3.2.6-exec.jar`",
+        "> `./scripts/benchmark.sh /path/to/shinyproxy-3.2.6.jar`",
         "",
         "| Measurement | This implementation |",
         "| --- | --- |",

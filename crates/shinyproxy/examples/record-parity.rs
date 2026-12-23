@@ -26,7 +26,7 @@
 //! then compares this implementation against:
 //!
 //! ```sh
-//! java -jar shinyproxy-3.2.6-exec.jar --spring.config.location=parity.yml --proxy.port=8091 &
+//! java -jar shinyproxy-3.2.6.jar --spring.config.location=parity.yml --proxy.port=8091 &
 //! cargo run -p shinyproxy --example record-parity -- \
 //!     --base-url http://127.0.0.1:8091 --implementation "Java ShinyProxy 3.2.6" \
 //!     --out crates/shinyproxy/tests/fixtures/parity/java-3.2.6.json

@@ -430,7 +430,12 @@ impl ProxyService {
             {
                 dispatcher.remove_pending(&proxy.id);
             }
-            while self.starting.contains_key(&proxy.id) {
+            // (a server that shuts down does not wait for the download of an image)
+            let deadline = (reason == ProxyStopReason::Shutdown)
+                .then(|| tokio::time::Instant::now() + Duration::from_secs(5));
+            while self.starting.contains_key(&proxy.id)
+                && deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline)
+            {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             // the start may have added the container just before it saw that it has to stop

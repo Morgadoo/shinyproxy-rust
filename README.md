@@ -18,7 +18,7 @@ Open Source Enterprise Deployment for Data Science Apps — a **Rust reimplement
 
 **(c) Copyright Open Analytics NV, 2016-2026 - Apache License 2.0**
 
-This repository contains a from-scratch rewrite of ShinyProxy 3.2.4 in Rust. It is a drop-in replacement: the
+This repository contains a from-scratch rewrite of ShinyProxy 3.2.6 in Rust. It is a drop-in replacement: the
 same `application.yml`, the same HTTP routes and JSON API, the same container labels and environment
 variables, the same pages — but a single static binary instead of a JVM, and a fraction of the memory.
 Everything that behaves differently is listed in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
@@ -84,6 +84,10 @@ dumping). The security review and the fixes it led to are in [docs/SECURITY_REVI
   every deviation.
 * [docs/MIGRATION.md](docs/MIGRATION.md) — how to move an existing ShinyProxy deployment to this build.
 * [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — how the crates map onto the Java layering.
+* [docs/HARDENING.md](docs/HARDENING.md) — **read this before you put a server on the internet**: limits, reverse
+  proxy, isolation of the apps.
+* [docs/API.md](docs/API.md) — using the API from scripts and AI agents.
+* [AGENTS.md](AGENTS.md) — the guide to this repository for AI agents and new contributors.
 * [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md) — the security review, the fixes it led to and the
   remaining recommendations, plus a verified feature-parity inventory.
 * [docs/TESTING.md](docs/TESTING.md) — how to run the test suites, including the ones that need Docker,

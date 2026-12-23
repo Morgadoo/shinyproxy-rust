@@ -34,13 +34,13 @@
 #   (cd /tmp/sp-java-build && mvn -B -DskipTests package)
 #
 #   ./scripts/build-test-image.sh                       # the app image both servers start
-#   ./scripts/cross-validate.sh /tmp/sp-java-build/target/shinyproxy-3.2.6-exec.jar
+#   ./scripts/cross-validate.sh /tmp/sp-java-build/target/shinyproxy-3.2.6.jar
 #
 # The report is written to /tmp/cross-validation/report.md.
 
 set -euo pipefail
 
-JAR="${1:-/tmp/sp-java-build/target/shinyproxy-3.2.6-exec.jar}"
+JAR="${1:-/tmp/sp-java-build/target/shinyproxy-3.2.6.jar}"
 WORK="${SP_CROSS_WORK:-/tmp/cross-validation}"
 IMAGE="${SP_TEST_IMAGE:-sp-testapp:test}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

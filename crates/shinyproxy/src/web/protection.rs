@@ -25,7 +25,7 @@
 //!   a password hash (which is expensive on purpose) cannot be computed over and over;
 //! * [`Throttle`] limits how many apps one client or user starts per minute;
 //! * [`ClientAddress`] tells which client a request comes from, also behind a reverse proxy;
-//! * [`read_own_bodies`] limits how long and how large the requests to ShinyProxy itself may be.
+//! * [`with_own_body`] limits how long and how large the requests to ShinyProxy itself may be.
 //!
 //! The Java implementation leaves all of this to the reverse proxy in front of it.
 
@@ -273,22 +273,19 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 /// How long a client may take to send it.
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Reads the body of a request before it is handled, so that a client that sends it byte by byte does not
-/// keep a connection forever. The requests to the apps are streamed and have no limit.
-pub async fn read_own_bodies(
-    axum::extract::State(context): axum::extract::State<String>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let path = request.uri().path();
-    let path = path.strip_prefix(context.as_str()).unwrap_or(path);
-    let for_an_app = ["/app_proxy/", "/app_direct", "/api/route/", "/grafana"]
+/// Whether the requests to a path (without the context path) go to an app; they are streamed without a limit.
+pub fn is_app_path(path: &str) -> bool {
+    ["/app_proxy/", "/app_direct", "/api/route/", "/grafana"]
         .iter()
-        .any(|prefix| path.starts_with(prefix));
-    if for_an_app || matches!(*request.method(), Method::GET | Method::HEAD) {
+        .any(|prefix| path.starts_with(prefix))
+}
+
+/// Reads the body of a request to ShinyProxy itself before it is handled, so that a client that sends it byte
+/// by byte does not keep a connection forever.
+pub async fn with_own_body(request: Request, next: Next) -> Response {
+    if matches!(*request.method(), Method::GET | Method::HEAD) {
         return next.run(request).await;
     }
-
     let (parts, body) = request.into_parts();
     let status =
         match tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, MAX_BODY)).await {
