@@ -114,7 +114,7 @@ expression: html
                             <td>
                                 <b>ShinyProxy version</b>
                             </td>
-                            <td class="admin-monospace">0.1.0</td>
+                            <td class="admin-monospace">{version}</td>
                         </tr>
                         <tr>
                             <td>

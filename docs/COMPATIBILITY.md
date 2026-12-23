@@ -370,7 +370,7 @@ behaviour was verified against:
 
 ```
 $ shinyproxy --version
-shinyproxy 0.1.0 (Rust implementation, compatible with ShinyProxy 3.2.6)
+shinyproxy 0.1.3 (Rust implementation, compatible with ShinyProxy 3.2.6)
 commit 758357a, built 2026-08-15T05:06:06Z
 ```
 
