@@ -64,6 +64,7 @@ static SPEC_KEYS: &[KeyDef] = {
         scalar("proxy.specs[].container-cpu-limit", Supported),
         scalar("proxy.specs[].container-privileged", Supported),
         scalar("proxy.specs[].container-resource-name", Supported),
+        scalar("proxy.specs[].resource-name", Supported),
         map("proxy.specs[].labels", Supported),
         scalar("proxy.specs[].port", Supported),
         scalar("proxy.specs[].target-path", Supported),
@@ -181,7 +182,7 @@ pub fn markdown() -> String {
     out.push_str("# Configuration reference\n\n");
     out.push_str(
         "ShinyProxy (Rust) reads the same `application.yml` as the Java implementation \
-         (version 3.2.4). This page lists every property that is understood, its shape and whether the \
+         (version 3.2.6). This page lists every property that is understood, its shape and whether the \
          behaviour behind it is already implemented in this rewrite.\n\n\
          *This file is generated:* run\n\n```\ncargo run -q -p shinyproxy --example config-docs > docs/CONFIGURATION.md\n```\n\n\
          after changing `crates/containerproxy/src/config/schema.rs` or \

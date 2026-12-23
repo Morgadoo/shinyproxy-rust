@@ -30,6 +30,7 @@ pub mod model;
 pub mod monitoring;
 pub mod oidc;
 pub mod openapi;
+pub mod protection;
 pub mod router;
 pub mod server;
 pub mod state;

@@ -31,13 +31,14 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use containerproxy::auth::AuthenticatedUser;
 use containerproxy::dataplane::cache_headers;
-use containerproxy::dataplane::http::{app_unavailable_response, ForwardOptions};
+use containerproxy::dataplane::http::app_unavailable_response;
 use containerproxy::dataplane::inject::ScriptInjector;
+use containerproxy::dataplane::tunnels::Owner;
 use containerproxy::dataplane::ws::{proxy_upgrade, TunnelObserver};
 use containerproxy::model::proxy::{now_millis, Proxy, ProxyStatus, ProxyStopReason};
 use containerproxy::model::runtime_value::{
@@ -52,6 +53,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::model::{prepare_model, Page};
+use super::protection::{too_many_requests, ClientAddress};
 use super::router::CurrentUser;
 use super::state::AppState;
 use crate::runtime_values::{
@@ -88,12 +90,16 @@ pub async fn app_page(
         .cloned()
         .unwrap_or_else(|| DEFAULT_INSTANCE.to_string());
     let sub_path = path.get("sub").cloned().unwrap_or_default();
+    // the instance ends up in the page and in the URLs its script builds, so it must be a valid name
+    // (`AppRequestInfo.fromURI` refuses the page otherwise)
+    if instance.len() > 64 || !is_valid_instance_name(&instance) {
+        return api_fail("Invalid app instance name");
+    }
 
     let spec = state.specs.spec(&app_name).cloned();
-    let proxy = find_user_proxy(&state, user.as_ref(), &app_name, &instance);
+    let proxy = find_user_proxy(&state, user.as_ref(), &app_name, &instance).await;
 
-    // no access (or no such app) and no running app: Spring's access denied handler answers with the API
-    // document, whatever the request asked for (verified against the Java implementation)
+    // no access (or no such app) and no running app
     let Some(spec) = spec.filter(|spec| state.can_access(user.as_ref(), spec)) else {
         if proxy.is_none() {
             return forbidden_document();
@@ -143,7 +149,7 @@ fn render_app_page(
     app_name: &str,
     instance: &str,
     spec: Option<&ProxySpec>,
-    proxy: Option<Proxy>,
+    proxy: Option<Arc<Proxy>>,
     sub_path: &str,
     query: &HashMap<String, String>,
 ) -> Response {
@@ -343,6 +349,7 @@ fn redirect_for_mapping(
 /// `POST /app_i/{specId}/{instance}` — starts an app.
 pub async fn start_app(
     State(state): State<Arc<AppState>>,
+    axum::Extension(client): axum::Extension<ClientAddress>,
     axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
     Path((spec_id, instance)): Path<(String, String)>,
     body: Option<Json<StartAppBody>>,
@@ -363,23 +370,23 @@ pub async fn start_app(
         return api_fail("Invalid app instance name");
     }
 
-    if find_user_proxy(&state, Some(&user), &spec_id, &instance).is_some() {
+    // the checks and the creation of the proxy are one step, so parallel starts cannot pass them all
+    let start_guard = state.lock_starts(&user.id).await;
+    if find_user_proxy(&state, Some(&user), &spec_id, &instance)
+        .await
+        .is_some()
+    {
         return api_fail("You already have an instance of this app with the given name");
     }
 
     // max-instances per user and app
-    let max_instances = state
-        .max_instances(Some(&user))
-        .get(&spec_id)
-        .copied()
-        .unwrap_or(1);
-    if max_instances >= 0 {
-        let running = state.proxies.user_proxies_by_spec(&user.id, &spec_id).len() as i64;
-        if running >= max_instances {
-            return api_fail(&format!(
-                "Cannot start this app because you are using the maximum number of instances ({max_instances}) of this app."
-            ));
-        }
+    if let Err(max_instances) = state.check_max_instances(&user, &spec_id) {
+        return api_fail(&format!(
+            "Cannot start this app because you are using the maximum number of instances ({max_instances}) of this app."
+        ));
+    }
+    if let Err(wait) = state.count_start(client, &user) {
+        return too_many_requests(wait);
     }
 
     let proxy_id = uuid::Uuid::new_v4().to_string();
@@ -401,6 +408,7 @@ pub async fn start_app(
             Ok(proxy) => proxy,
             Err(error) => return api_fail(&error.to_string()),
         };
+    drop(start_guard);
 
     // starting takes a while: answer immediately (status New) and continue in the background, exactly
     // like the Java AsyncProxyService
@@ -413,7 +421,7 @@ pub async fn start_app(
             .start_proxy(proxy, &spec, &user_context)
             .await
         {
-            Ok(proxy) => background_state.router.add_mappings(&proxy),
+            Ok(_) => {}
             Err(error) => tracing::warn!("failed to start app {spec_id}: {error}"),
         }
     });
@@ -423,6 +431,88 @@ pub async fn start_app(
         Json(json!({"status": "success", "data": response})),
     )
         .into_response()
+}
+
+/// `POST /api/proxy/{specId}` — starts an app through the API (`ProxyController.startProxy`).
+///
+/// Unlike the start of the page of an app, the answer comes when the app is up: 201 with the proxy, as in
+/// Java. The app is served under `/api/route/{proxyId}/` and has no instance name, so it never takes the
+/// place of an app the user opened in the browser. `max-instances` applies here too (Java only checks it
+/// in the browser flow, which lets a script start any number of apps).
+pub async fn start_proxy_api(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(client): axum::Extension<ClientAddress>,
+    axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
+    Path(spec_id): Path<String>,
+    body: Option<Json<StartAppBody>>,
+) -> Response {
+    let Some(user) = user else {
+        return api_forbidden();
+    };
+    let Some(spec) = state
+        .specs
+        .spec(&spec_id)
+        .cloned()
+        .filter(|spec| state.can_access(Some(&user), spec))
+    else {
+        return api_forbidden();
+    };
+
+    let start_guard = state.lock_starts(&user.id).await;
+    if let Err(max_instances) = state.check_max_instances(&user, &spec_id) {
+        return api_fail(&format!(
+            "Cannot start this app because you are using the maximum number of instances ({max_instances}) of this app."
+        ));
+    }
+    if let Err(wait) = state.count_start(client, &user) {
+        return too_many_requests(wait);
+    }
+
+    let proxy_id = uuid::Uuid::new_v4().to_string();
+    let body = body.map(|Json(body)| body).unwrap_or_default();
+    let mut runtime_values =
+        shinyproxy_runtime_values(&state, &spec, DEFAULT_INSTANCE, &proxy_id, body.timezone);
+    runtime_values.retain(|value| {
+        value.key.env_var != PUBLIC_PATH.env_var && value.key.env_var != APP_INSTANCE.env_var
+    });
+    runtime_values.push(RuntimeValue::string(
+        &PUBLIC_PATH,
+        format!("{}api/route/{proxy_id}/", state.context_path_with_slash()),
+    ));
+    match state.parse_parameters(Some(&user), &spec, body.parameters.as_ref()) {
+        Ok(values) => runtime_values.extend(values),
+        Err(error) => return api_fail(&error.0),
+    }
+
+    let created =
+        match state
+            .proxies
+            .create_proxy(&proxy_id, &user.to_user_context(), &spec, runtime_values)
+        {
+            Ok(created) => created,
+            Err(error) => return api_fail(&error.to_string()),
+        };
+    drop(start_guard);
+
+    match state
+        .proxies
+        .start_proxy(created, &spec, &user.to_user_context())
+        .await
+    {
+        Ok(started) => (
+            StatusCode::CREATED,
+            Json(json!({"status": "success", "data": started.api_json()})),
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::warn!("failed to start app {spec_id} through the API: {error}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"status": "error", "data": "Failed to start proxy"})),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// The ShinyProxy specific runtime values of a new proxy (`ShinyProxySpecProvider.getRuntimeValues`).
@@ -463,6 +553,14 @@ fn shinyproxy_runtime_values(
             format!("{}app_proxy/{proxy_id}/", state.context_path_with_slash()),
         ),
     ];
+    // the name of a time zone, sent by the browser; it ends up in a label and in the environment of the app
+    let timezone = timezone.filter(|timezone| {
+        timezone.len() <= 64
+            && timezone.chars().all(|character| {
+                character.is_ascii_alphanumeric()
+                    || matches!(character, '/' | '_' | '-' | '+' | ':')
+            })
+    });
     if let Some(timezone) = timezone {
         values.push(RuntimeValue::string(&USER_TIMEZONE, timezone));
     }
@@ -488,6 +586,7 @@ pub async fn app_proxy(
     if target_id.len() != TARGET_ID_LENGTH {
         return app_stopped_response();
     }
+    let own_path = format!("{prefix}{target_id}/");
 
     // `sp_proxy_id` overrides the lookup, as in the Java implementation; the query is only parsed when the
     // parameter can be there at all (this handler runs for every request an app receives)
@@ -501,8 +600,8 @@ pub async fn app_proxy(
                 .map(|(_, value)| value.to_string())
         });
     let proxy = match override_id {
-        Some(proxy_id) => state.proxies.proxy_ref(&proxy_id),
-        None => find_proxy_by_target(&state, user.as_ref(), target_id),
+        Some(proxy_id) => state.proxies.shared_proxy(&proxy_id).await,
+        None => find_proxy_by_target(&state, user.as_ref(), target_id).await,
     };
 
     let Some(proxy) = proxy else {
@@ -512,7 +611,7 @@ pub async fn app_proxy(
         return app_stopped_response();
     }
 
-    let Some(resolved) = state.router.resolve(&proxy, sub_path) else {
+    let Some(resolved) = containerproxy::dataplane::resolve(&proxy, sub_path) else {
         return app_stopped_response();
     };
 
@@ -520,13 +619,8 @@ pub async fn app_proxy(
     let inject = should_inject_script(&method, request.headers());
     let url = resolved.url(request.uri().query());
 
-    let mut options = ForwardOptions {
-        extra_headers: state.proxy_headers(&proxy),
-        force_identity_encoding: inject,
-    };
-    if !inject {
-        options.force_identity_encoding = false;
-    }
+    let mut options = state.forward_options(state.proxy_headers(&proxy), &session, &request);
+    options.force_identity_encoding = inject;
 
     let heartbeat_rate =
         Duration::from_millis(state.settings.proxy.heartbeat_rate_ms().max(1) as u64);
@@ -556,7 +650,9 @@ pub async fn app_proxy(
     };
 
     if response.status() == StatusCode::SERVICE_UNAVAILABLE {
-        return app_crashed_or_stopped(&state, &proxy).await;
+        if let Some(unavailable) = unavailable_after_503(&state, &proxy).await {
+            return unavailable;
+        }
     }
 
     // cache headers of the app, according to the mode of the proxy
@@ -566,6 +662,7 @@ pub async fn app_proxy(
         .and_then(parse_cache_headers_mode)
         .unwrap_or(CacheHeadersMode::EnforceNoCache);
     cache_headers::apply(mode, &method, response.headers_mut());
+    keep_to_own_path(response.headers_mut(), &own_path);
 
     if inject && is_html(response.headers()) {
         let script = format!(
@@ -575,15 +672,45 @@ pub async fn app_proxy(
         );
         let (mut parts, body) = response.into_parts();
         parts.headers.remove(header::CONTENT_LENGTH);
-        let mut injector = ScriptInjector::new(&script);
-        let stream = body.into_data_stream().map(move |chunk| match chunk {
-            Ok(chunk) => Ok(injector.push(&chunk)),
-            Err(error) => Err(error),
-        });
+        // the injector holds back the last bytes of every chunk (a marker may be split across chunks), so
+        // the end of the body must flush it, otherwise the tail of the page is lost
+        let stream = futures::stream::unfold(
+            (body.into_data_stream(), Some(ScriptInjector::new(&script))),
+            |(mut body, mut injector)| async move {
+                let active = injector.as_mut()?;
+                match body.next().await {
+                    Some(Ok(chunk)) => {
+                        let output = active.push(&chunk);
+                        Some((Ok(output), (body, injector)))
+                    }
+                    Some(Err(error)) => Some((Err(error), (body, None))),
+                    None => {
+                        let output = active.finish();
+                        Some((Ok(output), (body, None)))
+                    }
+                }
+            },
+        );
         return Response::from_parts(parts, Body::from_stream(stream));
     }
 
     response
+}
+
+/// Limits what the headers of an app can do to the pages next to it: all apps and ShinyProxy itself share one
+/// origin, so an app could install a service worker for the login page or remove the cookies of every page.
+fn keep_to_own_path(headers: &mut HeaderMap, public_path: &str) {
+    headers.remove("clear-site-data");
+    if headers.contains_key("service-worker-allowed") {
+        // the default is the directory of the script; an app may use its whole own path
+        match HeaderValue::from_str(public_path)
+            .ok()
+            .filter(|_| public_path != "/")
+        {
+            Some(path) => headers.insert("service-worker-allowed", path),
+            None => headers.remove("service-worker-allowed"),
+        };
+    }
 }
 
 /// Reports heartbeats of the WebSocket tunnel to the heartbeat store.
@@ -597,6 +724,14 @@ struct HeartbeatObserver {
     user_id: Option<String>,
 }
 
+impl HeartbeatObserver {
+    /// What the tunnel ends with.
+    fn owners(&self) -> impl Iterator<Item = Owner> {
+        let session = self.session_id.clone().map(Owner::Session);
+        std::iter::once(Owner::Proxy(self.proxy_id.clone())).chain(session)
+    }
+}
+
 impl TunnelObserver for HeartbeatObserver {
     fn heartbeat(&self) {
         self.state.heartbeats.update(&self.proxy_id, now_millis());
@@ -606,12 +741,27 @@ impl TunnelObserver for HeartbeatObserver {
         }
     }
 
-    fn opened(&self) {
+    fn opened(&self) -> Vec<tokio_util::sync::CancellationToken> {
         self.state.websockets.opened();
+        let tunnels = self.state.proxies.tunnels();
+        let ends: Vec<_> = self.owners().map(|owner| tunnels.opened(owner)).collect();
+        // the app may have been stopped between the check of the request and now
+        let stopped = self
+            .state
+            .proxies
+            .proxy(&self.proxy_id)
+            .is_none_or(|proxy| proxy.status != ProxyStatus::Up);
+        if stopped {
+            tunnels.end(&Owner::Proxy(self.proxy_id.clone()));
+        }
+        ends
     }
 
     fn closed(&self) {
         self.state.websockets.closed();
+        for owner in self.owners() {
+            self.state.proxies.tunnels().closed(owner);
+        }
     }
 }
 
@@ -647,6 +797,34 @@ fn is_html(headers: &HeaderMap) -> bool {
 
 /// The headers ShinyProxy adds to every request to the app.
 /// Decides between `app_crashed` and `app_stopped_or_non_existent` and stops a crashed app.
+/// An app answered 503 (`defaultResponseListener`): when it is still healthy that is the app's own
+/// answer and it passes through (`None`); otherwise the app crashed (and is stopped) or is gone.
+async fn unavailable_after_503(state: &Arc<AppState>, proxy: &Proxy) -> Option<Response> {
+    let Some(current) = state
+        .proxies
+        .proxy(&proxy.id)
+        .filter(|current| !current.status.is_unavailable())
+    else {
+        return Some(app_unavailable_response(false));
+    };
+    if state.proxies.is_proxy_healthy(&current).await {
+        tracing::info!(
+            "Failed request was proxied to the app, status: 503 [proxyId: {}]",
+            current.id
+        );
+        return None;
+    }
+    tracing::info!(
+        "Proxy unreachable/crashed, stopping it now [proxyId: {}]",
+        current.id
+    );
+    let _ = state
+        .proxies
+        .stop_proxy(&current, ProxyStopReason::Crashed)
+        .await;
+    Some(app_unavailable_response(true))
+}
+
 async fn app_crashed_or_stopped(state: &Arc<AppState>, proxy: &Proxy) -> Response {
     let current = state.proxies.proxy(&proxy.id);
     match current {
@@ -656,7 +834,6 @@ async fn app_crashed_or_stopped(state: &Arc<AppState>, proxy: &Proxy) -> Respons
                     "Proxy unreachable/crashed, stopping it now [proxyId: {}]",
                     current.id
                 );
-                state.router.remove_mappings(&current.id);
                 let _ = state
                     .proxies
                     .stop_proxy(&current, ProxyStopReason::Crashed)
@@ -675,6 +852,7 @@ async fn app_crashed_or_stopped(state: &Arc<AppState>, proxy: &Proxy) -> Respons
 /// exactly as in the Java implementation.
 pub async fn app_direct(
     State(state): State<Arc<AppState>>,
+    axum::Extension(client): axum::Extension<ClientAddress>,
     axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
     session: tower_sessions::Session,
     request: Request,
@@ -683,7 +861,7 @@ pub async fn app_direct(
     let path = request.uri().path().to_string();
 
     let Some(info) = AppRequestInfo::parse(&path, context) else {
-        return (StatusCode::FORBIDDEN, "Forbidden\n").into_response();
+        return forbidden_document();
     };
 
     // the URL must end with a slash, otherwise relative links of the app break
@@ -698,10 +876,20 @@ pub async fn app_direct(
     };
 
     let Some(user) = user else {
-        return (StatusCode::FORBIDDEN, "Forbidden\n").into_response();
+        return forbidden_document();
     };
 
-    let mut proxy = find_user_proxy(&state, Some(&user), &info.app_name, &info.app_instance);
+    let mut proxy = find_user_proxy(&state, Some(&user), &info.app_name, &info.app_instance).await;
+    // every request of the app passes here, so the lock is only taken when the app has to be started;
+    // a request that waited for it looks again, another one may just have started the app
+    let mut start_guard = None;
+    if proxy.is_none() {
+        start_guard = Some(state.lock_starts(&user.id).await);
+        proxy = find_user_proxy(&state, Some(&user), &info.app_name, &info.app_instance).await;
+        if proxy.is_some() {
+            start_guard = None;
+        }
+    }
     if proxy.is_none() {
         let Some(spec) = state
             .specs
@@ -709,22 +897,14 @@ pub async fn app_direct(
             .cloned()
             .filter(|spec| state.can_access(Some(&user), spec))
         else {
-            return (StatusCode::FORBIDDEN, "Forbidden\n").into_response();
+            return forbidden_document();
         };
 
-        // max-instances per user and app
-        let max_instances = state
-            .max_instances(Some(&user))
-            .get(&info.app_name)
-            .copied()
-            .unwrap_or(1);
-        if max_instances >= 0
-            && state
-                .proxies
-                .user_proxies_by_spec(&user.id, &info.app_name)
-                .len() as i64
-                >= max_instances
-        {
+        if let Err(wait) = state.count_start(client, &user) {
+            return too_many_requests(wait);
+        }
+        // max-instances per user and app (checked and created in one step, see `lock_starts`)
+        if state.check_max_instances(&user, &info.app_name).is_err() {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Cannot start new proxy because the maximum amount of instances of this proxy has been reached\n",
@@ -760,6 +940,7 @@ pub async fn app_direct(
                     .into_response()
             }
         };
+        drop(start_guard);
 
         match state
             .proxies
@@ -767,8 +948,7 @@ pub async fn app_direct(
             .await
         {
             Ok(started) => {
-                state.router.add_mappings(&started);
-                proxy = Some(started);
+                proxy = Some(Arc::new(started));
             }
             Err(error) => {
                 return (
@@ -796,7 +976,7 @@ pub async fn app_direct(
         }
     };
 
-    let Some(resolved) = state.router.resolve(&proxy, &sub_path) else {
+    let Some(resolved) = containerproxy::dataplane::resolve(&proxy, &sub_path) else {
         return app_stopped_response();
     };
     let url = resolved.url(request.uri().query());
@@ -804,13 +984,13 @@ pub async fn app_direct(
 }
 
 /// Waits until a proxy is up, giving up after ten minutes (as in `AppDirectController`).
-async fn wait_until_up(state: &Arc<AppState>, proxy: &Proxy) -> Option<Proxy> {
+async fn wait_until_up(state: &Arc<AppState>, proxy: &Arc<Proxy>) -> Option<Arc<Proxy>> {
     if proxy.status == ProxyStatus::Up {
         return Some(proxy.clone());
     }
     for _ in 0..600 {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        match state.proxies.proxy(&proxy.id) {
+        match state.proxies.shared_proxy(&proxy.id).await {
             Some(current) if current.status == ProxyStatus::Up => return Some(current),
             Some(current) if current.status == ProxyStatus::New => continue,
             _ => return None,
@@ -838,13 +1018,13 @@ pub async fn api_route(
         None => (rest.to_string(), String::new()),
     };
 
-    let Some(proxy) = find_proxy_by_target(&state, user.as_ref(), &target_id) else {
+    let Some(proxy) = find_proxy_by_target(&state, user.as_ref(), &target_id).await else {
         return forbidden_document();
     };
     if proxy.status.is_unavailable() {
         return forbidden_document();
     }
-    let Some(resolved) = state.router.resolve(&proxy, &sub_path) else {
+    let Some(resolved) = containerproxy::dataplane::resolve(&proxy, &sub_path) else {
         return forbidden_document();
     };
     let url = resolved.url(request.uri().query());
@@ -861,10 +1041,7 @@ async fn forward_to_app(
     user: Option<&containerproxy::auth::AuthenticatedUser>,
 ) -> Response {
     let method = request.method().clone();
-    let options = ForwardOptions {
-        extra_headers: state.proxy_headers(proxy),
-        force_identity_encoding: false,
-    };
+    let options = state.forward_options(state.proxy_headers(proxy), session, &request);
     let heartbeat_rate =
         Duration::from_millis(state.settings.proxy.heartbeat_rate_ms().max(1) as u64);
     let observer: Arc<dyn TunnelObserver> = Arc::new(HeartbeatObserver {
@@ -878,7 +1055,9 @@ async fn forward_to_app(
     match proxy_upgrade(request, url, &options, heartbeat_rate, observer).await {
         Ok(mut response) => {
             if response.status() == StatusCode::SERVICE_UNAVAILABLE {
-                return app_crashed_or_stopped(state, proxy).await;
+                if let Some(unavailable) = unavailable_after_503(state, proxy).await {
+                    return unavailable;
+                }
             }
             let mode = proxy
                 .runtime_value(&runtime_value::CACHE_HEADERS_MODE)
@@ -886,6 +1065,10 @@ async fn forward_to_app(
                 .and_then(parse_cache_headers_mode)
                 .unwrap_or(CacheHeadersMode::EnforceNoCache);
             cache_headers::apply(mode, &method, response.headers_mut());
+            let public_path = proxy
+                .runtime_value(&PUBLIC_PATH)
+                .unwrap_or_else(|| "/".to_string());
+            keep_to_own_path(response.headers_mut(), &public_path);
             response
         }
         Err(error) => {
@@ -952,7 +1135,7 @@ pub async fn heartbeat(
     axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
     Path(proxy_id): Path<String>,
 ) -> Response {
-    let Some(proxy) = owned_available_proxy(&state, user.as_ref(), &proxy_id) else {
+    let Some(proxy) = owned_available_proxy(&state, user.as_ref(), &proxy_id).await else {
         return app_stopped_api_response();
     };
     state.heartbeats.update(&proxy.id, now_millis());
@@ -969,7 +1152,7 @@ pub async fn heartbeat_info(
     axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
     Path(proxy_id): Path<String>,
 ) -> Response {
-    let Some(proxy) = owned_available_proxy(&state, user.as_ref(), &proxy_id) else {
+    let Some(proxy) = owned_available_proxy(&state, user.as_ref(), &proxy_id).await else {
         return app_stopped_api_response();
     };
     let last_heartbeat = state.heartbeats.get(&proxy.id);
@@ -987,42 +1170,47 @@ pub async fn heartbeat_info(
 }
 
 /// The proxy of a user with the given app name and instance.
-pub fn find_user_proxy(
+pub async fn find_user_proxy(
     state: &AppState,
     user: Option<&AuthenticatedUser>,
     app_name: &str,
     instance: &str,
-) -> Option<Proxy> {
+) -> Option<Arc<Proxy>> {
     let user = user?;
     state
         .proxies
-        .user_proxies_by_spec(&user.id, app_name)
+        .shared_user_proxies(&user.id)
+        .await
         .into_iter()
         .find(|proxy| {
-            proxy
-                .runtime_value(&APP_INSTANCE)
-                .is_some_and(|value| value == instance)
+            proxy.spec_id.as_deref() == Some(app_name)
+                && proxy
+                    .runtime_value(&APP_INSTANCE)
+                    .is_some_and(|value| value == instance)
         })
 }
 
 /// The proxy of a user with the given target id.
-fn find_proxy_by_target(
+async fn find_proxy_by_target(
     state: &AppState,
     user: Option<&AuthenticatedUser>,
     target_id: &str,
-) -> Option<std::sync::Arc<Proxy>> {
+) -> Option<Arc<Proxy>> {
     let user = user?;
     // shared instead of copied: this runs on every request an app receives
-    state.proxies.find_user_proxy_by_target(&user.id, target_id)
+    state
+        .proxies
+        .user_proxy_by_target(&user.id, target_id)
+        .await
 }
 
 /// A proxy of the user that is currently available.
-fn owned_available_proxy(
+async fn owned_available_proxy(
     state: &AppState,
     user: Option<&AuthenticatedUser>,
     proxy_id: &str,
-) -> Option<Proxy> {
-    let proxy = state.proxies.proxy(proxy_id)?;
+) -> Option<Arc<Proxy>> {
+    let proxy = state.proxies.shared_proxy(proxy_id).await?;
     if proxy.status.is_unavailable() || !is_owner(state, user, &proxy) {
         return None;
     }
@@ -1069,13 +1257,9 @@ fn app_stopped_api_response() -> Response {
         .into_response()
 }
 
-/// The document Spring's access denied handler produces (403 with the API envelope).
+/// The answer of Spring's access denied handler: the API document, or a page for a browser.
 pub fn forbidden_document() -> Response {
-    (
-        StatusCode::FORBIDDEN,
-        Json(json!({"status": "fail", "data": "forbidden"})),
-    )
-        .into_response()
+    super::router::error_answer(StatusCode::FORBIDDEN)
 }
 
 /// The same answer, for requests of the iframe.

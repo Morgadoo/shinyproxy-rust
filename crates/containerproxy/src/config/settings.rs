@@ -36,8 +36,10 @@ use super::flex::{FlexBool, FlexI64, FlexString, StringList};
 pub const DEFAULT_HEARTBEAT_RATE_MS: i64 = 10_000;
 /// Default heartbeat timeout in milliseconds (`RuntimeValueService.DEFAULT_TIMEOUT`).
 pub const DEFAULT_HEARTBEAT_TIMEOUT_MS: i64 = 60_000;
-/// Default time to wait for a container to become reachable, in milliseconds.
+/// Default timeout of one request that checks whether a container is reachable, in milliseconds.
 pub const DEFAULT_CONTAINER_WAIT_TIMEOUT_MS: i64 = 5_000;
+/// Default time a container may take to become reachable, in milliseconds (`ShinyProxyTestStrategy`).
+pub const DEFAULT_CONTAINER_WAIT_TIME_MS: i64 = 20_000;
 /// Default port ShinyProxy listens on.
 pub const DEFAULT_PORT: u16 = 8080;
 /// Default address ShinyProxy binds to.
@@ -120,6 +122,9 @@ pub struct ProxySettings {
     pub container_wait_time: Option<FlexI64>,
     pub container_wait_timeout: Option<FlexI64>,
     pub max_total_instances: Option<FlexI64>,
+    pub max_failed_logins: Option<FlexI64>,
+    pub max_app_starts_per_minute: Option<FlexI64>,
+    pub max_sessions: Option<FlexI64>,
     pub default_max_instances: Option<FlexString>,
     pub default_proxy_max_lifetime: Option<FlexI64>,
     pub default_cache_headers_mode: Option<String>,
@@ -211,17 +216,45 @@ impl ProxySettings {
             .unwrap_or(DEFAULT_HEARTBEAT_TIMEOUT_MS)
     }
 
-    /// Time to wait for a container to respond, in milliseconds (`proxy.container-wait-timeout`).
+    /// Timeout of one request that checks whether a container responds, in milliseconds
+    /// (`proxy.container-wait-timeout`).
     pub fn container_wait_timeout_ms(&self) -> i64 {
         self.container_wait_timeout
-            .or(self.container_wait_time)
             .map(|value| value.0)
             .unwrap_or(DEFAULT_CONTAINER_WAIT_TIMEOUT_MS)
+    }
+
+    /// How long a container may take to become reachable in total, in milliseconds
+    /// (`proxy.container-wait-time`, 20 seconds by default as in `ShinyProxyTestStrategy`).
+    pub fn container_wait_time_ms(&self) -> i64 {
+        self.container_wait_time
+            .map(|value| value.0)
+            .unwrap_or(DEFAULT_CONTAINER_WAIT_TIME_MS)
     }
 
     /// Maximum number of proxies across all users (`proxy.max-total-instances`, default -1 = unlimited).
     pub fn max_total_instances(&self) -> i64 {
         self.max_total_instances.map(|value| value.0).unwrap_or(-1)
+    }
+
+    /// How many failed logins a client may have for one user in five minutes (default 10, -1 = unlimited).
+    pub fn max_failed_logins(&self) -> i64 {
+        self.max_failed_logins.map(|value| value.0).unwrap_or(10)
+    }
+
+    /// How many apps a client or a user may start per minute (default -1 = unlimited).
+    pub fn max_app_starts_per_minute(&self) -> i64 {
+        self.max_app_starts_per_minute
+            .map(|value| value.0)
+            .unwrap_or(-1)
+    }
+
+    /// How many sessions are kept in memory (default 50000).
+    pub fn max_sessions(&self) -> usize {
+        self.max_sessions
+            .and_then(|value| usize::try_from(value.0).ok())
+            .filter(|sessions| *sessions > 0)
+            .unwrap_or(50_000)
     }
 
     /// Whether proxies are stopped when ShinyProxy shuts down (default true).
@@ -688,6 +721,7 @@ pub struct ServerSettings {
     pub frame_options: Option<String>,
     /// Removed in ShinyProxy 3.x; a warning is logged when it is present.
     pub use_forward_headers: Option<String>,
+    pub forward_headers_strategy: Option<String>,
 }
 
 impl ServerSettings {
@@ -709,6 +743,17 @@ impl ServerSettings {
         self.secure_cookies.map(|value| value.0).unwrap_or(false)
     }
 
+    /// Whether a reverse proxy sets the `X-Forwarded-*` headers (`server.forward-headers-strategy` is `native`
+    /// or `framework`), so that they tell which client a request comes from.
+    pub fn trusts_forward_headers(&self) -> bool {
+        self.forward_headers_strategy
+            .as_deref()
+            .is_some_and(|strategy| {
+                strategy.eq_ignore_ascii_case("native")
+                    || strategy.eq_ignore_ascii_case("framework")
+            })
+    }
+
     /// `X-Frame-Options` behaviour (default `disable`).
     pub fn frame_options(&self) -> &str {
         self.frame_options.as_deref().unwrap_or("disable")
@@ -720,6 +765,16 @@ impl ServerSettings {
 #[serde(default, rename_all = "kebab-case")]
 pub struct ServletSettings {
     pub context_path: Option<String>,
+    pub session: ServletSessionSettings,
+}
+
+/// `server.servlet.session.*`
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct ServletSessionSettings {
+    /// The session timeout of the servlet container, which Spring Session also uses when
+    /// `spring.session.timeout` is not set.
+    pub timeout: Option<String>,
 }
 
 /// The `spring.*` subset ShinyProxy uses.
@@ -769,11 +824,17 @@ impl SessionSettings {
     /// Spring reads the value as a `Duration`: a number is a number of seconds, and the suffixes `ms`,
     /// `s`, `m`, `h` and `d` are supported.
     pub fn timeout_duration(&self) -> std::time::Duration {
+        self.timeout_or(None)
+    }
+
+    /// The timeout, or `fallback` (`server.servlet.session.timeout`) when it is not set.
+    pub fn timeout_or(&self, fallback: Option<&str>) -> std::time::Duration {
         const DEFAULT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-        let Some(value) = self.timeout.as_deref().map(str::trim) else {
-            return DEFAULT;
-        };
-        parse_spring_duration(value).unwrap_or(DEFAULT)
+        [self.timeout.as_deref(), fallback]
+            .into_iter()
+            .flatten()
+            .find_map(parse_spring_duration)
+            .unwrap_or(DEFAULT)
     }
 }
 
@@ -915,6 +976,15 @@ impl ManagementSettings {
             .and_then(|value| u16::try_from(value).ok())
             .unwrap_or(DEFAULT_MANAGEMENT_PORT)
     }
+
+    /// Address of the management server (`management.server.address`), when it is configured.
+    pub fn address(&self) -> Option<&str> {
+        self.server
+            .address
+            .as_deref()
+            .map(str::trim)
+            .filter(|address| !address.is_empty())
+    }
 }
 
 /// `management.server.*`
@@ -922,6 +992,8 @@ impl ManagementSettings {
 #[serde(default, rename_all = "kebab-case")]
 pub struct ManagementServerSettings {
     pub port: Option<FlexI64>,
+    /// Address the management server listens on (`proxy.bind-address` when absent).
+    pub address: Option<String>,
 }
 
 /// `management.endpoints.*`
@@ -1019,6 +1091,14 @@ impl SpringdocToggle {
 }
 
 impl Settings {
+    /// How long a session lives without being used: `spring.session.timeout`, else
+    /// `server.servlet.session.timeout` (which Spring Session falls back to), else 30 minutes.
+    pub fn session_timeout(&self) -> std::time::Duration {
+        self.spring
+            .session
+            .timeout_or(self.server.servlet.session.timeout.as_deref())
+    }
+
     /// Application name (`spring.application.name`, default `ShinyProxy`).
     pub fn application_name(&self) -> &str {
         self.spring
@@ -1048,6 +1128,7 @@ mod tests {
         assert_eq!(settings.proxy.heartbeat_rate_ms(), 10_000);
         assert_eq!(settings.proxy.heartbeat_timeout_ms(), 60_000);
         assert_eq!(settings.proxy.container_wait_timeout_ms(), 5_000);
+        assert_eq!(settings.proxy.container_wait_time_ms(), 20_000);
         assert_eq!(settings.proxy.max_total_instances(), -1);
         assert!(settings.proxy.stop_proxies_on_shutdown());
         assert!(settings.proxy.username_case_sensitive());
@@ -1123,6 +1204,29 @@ mod tests {
 #[cfg(test)]
 mod session_timeout_tests {
     use super::*;
+
+    #[test]
+    fn the_servlet_session_timeout_is_the_fallback() {
+        let settings: Settings =
+            serde_yaml_ng::from_str("server:\n  servlet:\n    session:\n      timeout: 2h\n")
+                .unwrap();
+        assert_eq!(
+            settings.session_timeout(),
+            std::time::Duration::from_secs(7200)
+        );
+        let settings: Settings = serde_yaml_ng::from_str(
+            "server:\n  servlet:\n    session:\n      timeout: 2h\nspring:\n  session:\n    timeout: 10m\n",
+        )
+        .unwrap();
+        assert_eq!(
+            settings.session_timeout(),
+            std::time::Duration::from_secs(600)
+        );
+        assert_eq!(
+            Settings::default().session_timeout(),
+            std::time::Duration::from_secs(1800)
+        );
+    }
 
     #[test]
     fn parses_the_session_timeout_like_spring() {

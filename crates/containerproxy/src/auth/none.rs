@@ -56,9 +56,15 @@ impl AuthBackend for NoAuthenticationBackend {
     }
 }
 
+/// How the names of the anonymous users start.
+pub const ANONYMOUS_PREFIX: &str = "anonymous-";
+
 /// User name of an anonymous session.
 pub fn anonymous_user_id(session_id: &str) -> String {
-    format!("anonymous-{}", &crate::util::sha1_hex(session_id)[..12])
+    format!(
+        "{ANONYMOUS_PREFIX}{}",
+        &crate::util::sha1_hex(session_id)[..32]
+    )
 }
 
 #[cfg(test)]

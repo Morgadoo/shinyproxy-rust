@@ -219,10 +219,29 @@ fn record_line(record: &UsageRecord, attributes: &[String]) -> String {
         "{}\n",
         values
             .iter()
-            .map(|value| format!("\"{}\"", value.replace('"', "\"\"")))
+            .enumerate()
+            .map(|(index, value)| {
+                // the time is a number; every other column may hold a value of a user
+                let value = if index == 0 {
+                    value.clone()
+                } else {
+                    neutralise_formula(value)
+                };
+                format!("\"{}\"", value.replace('"', "\"\""))
+            })
             .collect::<Vec<_>>()
             .join(",")
     )
+}
+
+/// A spreadsheet opening the file runs a cell that starts with `=`, `+`, `-` or `@` as a formula
+/// (`=HYPERLINK(...)` as a user name), so such a value gets a leading `'`, as OWASP recommends.
+fn neutralise_formula(value: &str) -> String {
+    if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{value}")
+    } else {
+        value.to_string()
+    }
 }
 
 #[async_trait::async_trait]
@@ -376,17 +395,23 @@ impl SqlCollector {
             CollectorError::Setup(format!("cannot connect to {jdbc_url}: {error}"))
         })?;
 
-        sqlx::query(&create_table_statement(table, &attributes))
-            .execute(&pool)
-            .await
-            .map_err(|error| {
-                CollectorError::Setup(format!("cannot create the table {table}: {error}"))
-            })?;
+        sqlx::query(configured_names_only(create_table_statement(
+            table,
+            &attributes,
+        )))
+        .execute(&pool)
+        .await
+        .map_err(|error| {
+            CollectorError::Setup(format!("cannot create the table {table}: {error}"))
+        })?;
 
         // the extra columns of an existing table are added, as the Java collector does
         for attribute in &attributes {
             let statement = format!("alter table {table} add {attribute} text");
-            if let Err(error) = sqlx::query(&statement).execute(&pool).await {
+            if let Err(error) = sqlx::query(configured_names_only(statement))
+                .execute(&pool)
+                .await
+            {
                 tracing::debug!("column {attribute} of {table} exists already ({error})");
             }
         }
@@ -400,11 +425,17 @@ impl SqlCollector {
     }
 }
 
+/// Marks a statement as safe. The only text put into the statements of this collector is the name of the table and
+/// of the columns, which the administrator chose in the configuration; everything about a user is bound.
+fn configured_names_only(statement: String) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(statement)
+}
+
 #[async_trait::async_trait]
 impl StatCollector for SqlCollector {
     async fn write(&self, record: &UsageRecord) -> Result<(), String> {
         let statement = insert_statement(&self.table, &self.attributes, self.numbered_placeholders);
-        let mut query = sqlx::query(&statement)
+        let mut query = sqlx::query(configured_names_only(statement))
             // the timestamp is stored as the epoch millis of the event; a `timestamp` column accepts it
             // in SQLite and MySQL, and PostgreSQL receives the formatted value below
             .bind(record.event_time)
@@ -555,7 +586,7 @@ impl UsageStatsService {
         let service = self.clone();
         let mut receiver = events.subscribe();
         tokio::spawn(async move {
-            while let Ok(event) = receiver.recv().await {
+            while let Some(event) = crate::events::EventBus::next(&mut receiver).await {
                 if let Some(record) = UsageRecord::of(&event, crate::model::proxy::now_millis()) {
                     service.write(&record).await;
                 }
@@ -754,6 +785,14 @@ mod tests {
             "\"1700000000000\",\"jack\",\"ProxyStart\",\"01_hello\",\"openanalytics\""
         );
         assert_eq!(lines[2], "\"1700000000000\",\"jack\",\"Logout\",\"\",\"\"");
+        // a value of a user cannot become a formula in a spreadsheet
+        let formula = UsageRecord {
+            username: "=HYPERLINK(\"https://evil.example\")".to_string(),
+            ..record.clone()
+        };
+        assert!(
+            record_line(&formula, &[]).contains("\"'=HYPERLINK(\"\"https://evil.example\"\")\"")
+        );
 
         // an existing file is appended to, and the header is not repeated
         let collector =

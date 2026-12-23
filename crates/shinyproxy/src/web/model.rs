@@ -170,7 +170,18 @@ pub fn prepare_model(
     let max_instances = state.max_instances(user);
     model.insert("appMaxInstances".into(), json!(max_instances));
 
-    let apps: Vec<Value> = accessible.iter().map(|spec| app_value(spec)).collect();
+    // reading an extension means deserializing it, so every app is only read once
+    let template_properties: Map<String, Value> = accessible
+        .iter()
+        .map(|spec| {
+            let extension = ShinyProxySpecProvider::extension(spec);
+            (spec.id.clone(), json!(extension.template_properties))
+        })
+        .collect();
+    let apps: Vec<Value> = accessible
+        .iter()
+        .map(|spec| app_value(spec, &template_properties))
+        .collect();
     let app_ids: Vec<String> = accessible.iter().map(|spec| spec.id.clone()).collect();
     model.insert("apps".into(), json!(apps));
     model.insert("appIds".into(), json!(app_ids));
@@ -179,7 +190,6 @@ pub fn prepare_model(
     let mut app_urls = Map::new();
     let mut clean_descriptions = Map::new();
     let mut switch_instead_of_app = Map::new();
-    let mut template_properties = Map::new();
     for spec in &accessible {
         if let Some(logo) = state.app_logo(spec) {
             app_logos.insert(
@@ -204,12 +214,6 @@ pub fn prepare_model(
                     .unwrap_or(false)
             )),
         );
-        template_properties.insert(
-            spec.id.clone(),
-            json!(ShinyProxySpecProvider::extension(spec)
-                .template_properties
-                .inner()),
-        );
     }
     model.insert("appLogos".into(), Value::Object(app_logos));
     model.insert("appUrl".into(), Value::Object(app_urls));
@@ -218,41 +222,47 @@ pub fn prepare_model(
         "openSwitchInstanceInsteadOfApp".into(),
         Value::Object(switch_instead_of_app),
     );
+
+    // grouping
+    let (grouped, ungrouped, groups) = group_apps(state, &accessible, &template_properties);
+    model.insert("groupedApps".into(), grouped);
+    model.insert("ungroupedApps".into(), ungrouped);
+    model.insert("templateGroups".into(), groups);
     model.insert(
         "templateProperties".into(),
         Value::Object(template_properties),
     );
 
-    // grouping
-    let (grouped, ungrouped, groups) = group_apps(state, &accessible);
-    model.insert("groupedApps".into(), grouped);
-    model.insert("ungroupedApps".into(), ungrouped);
-    model.insert("templateGroups".into(), groups);
-
     model
 }
 
-fn app_value(spec: &ProxySpec) -> Value {
-    let template_properties = ShinyProxySpecProvider::extension(spec).template_properties;
+fn app_value(spec: &ProxySpec, template_properties: &Map<String, Value>) -> Value {
     json!({
         "id": spec.id,
         "displayName": spec.display_name,
         "description": spec.description,
-        "templateProperties": template_properties.inner(),
+        "templateProperties": template_properties.get(&spec.id),
     })
 }
 
 /// Groups the apps according to the configured template groups (`Thymeleaf.groupApps`).
-fn group_apps(state: &AppState, apps: &[&ProxySpec]) -> (Value, Value, Value) {
+fn group_apps(
+    state: &AppState,
+    apps: &[&ProxySpec],
+    template_properties: &Map<String, Value>,
+) -> (Value, Value, Value) {
     let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut ungrouped: Vec<Value> = Vec::new();
 
     for spec in apps {
         match ShinyProxySpecProvider::extension(spec).template_group {
             Some(group) if !group.is_empty() => {
-                grouped.entry(group).or_default().push(app_value(spec));
+                grouped
+                    .entry(group)
+                    .or_default()
+                    .push(app_value(spec, template_properties));
             }
-            _ => ungrouped.push(app_value(spec)),
+            _ => ungrouped.push(app_value(spec, template_properties)),
         }
     }
 

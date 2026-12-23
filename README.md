@@ -18,7 +18,7 @@ Open Source Enterprise Deployment for Data Science Apps — a **Rust reimplement
 
 **(c) Copyright Open Analytics NV, 2016-2026 - Apache License 2.0**
 
-This repository contains a from-scratch rewrite of ShinyProxy 3.2.4 in Rust. It is a drop-in replacement: the
+This repository contains a from-scratch rewrite of ShinyProxy 3.2.6 in Rust. It is a drop-in replacement: the
 same `application.yml`, the same HTTP routes and JSON API, the same container labels and environment
 variables, the same pages — but a single static binary instead of a JVM, and a fraction of the memory.
 Everything that behaves differently is listed in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
@@ -39,7 +39,16 @@ cargo build --release
 Navigate to <http://localhost:8080>; the demo configuration logs in with the username `jack` and the
 password `password`.
 
-With Docker:
+With Docker, pull the published image (linux/amd64 and linux/arm64):
+
+```sh
+docker pull ghcr.io/morgadoo/shinyproxy-rust:v0.1.1
+docker run --rm -p 8080:8080 -v /var/run/docker.sock:/var/run/docker.sock \
+    -v "$PWD/examples/application-demo.yml:/opt/shinyproxy/application.yml:ro" \
+    ghcr.io/morgadoo/shinyproxy-rust:v0.1.1
+```
+
+Or build the image locally:
 
 ```sh
 docker build -t shinyproxy-rust .
@@ -56,14 +65,15 @@ docker run --rm -p 8080:8080 -v /var/run/docker.sock:/var/run/docker.sock \
 | Container backends | `docker`, `docker-swarm`, `kubernetes`, `ecs` (best effort, see below), `local` (testing only) |
 | Authentication | `none`, `simple`, `ldap`, `openid` (auth-code flow, PKCE, refresh, MS Graph groups), `webservice`, `custom-header`, OAuth2 bearer tokens for the API |
 | UI | index, app page, admin pages, parameters, template groups, logos, my-apps modes, error pages — ported from the Thymeleaf templates |
-| API | every documented endpoint, plus the OpenAPI document and Swagger UI |
+| API | every documented endpoint (including `POST /api/proxy/{specId}`), with session cookies, HTTP Basic or OAuth2 bearer tokens, plus the OpenAPI document and Swagger UI |
 | Operations | heartbeats and timeouts, max lifetime, container logs, Prometheus metrics on a management port, usage statistics (CSV and SQL), structured and JSON logging |
 | High availability | `store-mode: Redis` (apps, heartbeats, host ports, sessions, seats), leader election, rolling updates with `proxy.version` |
 | Pre-initialized containers | `minimum-seats-available` with the seat model, the scaler and the delegate proxies |
 
-Known gaps: SAML authentication (fails at startup with a migration message), the ECS backend has not been
-validated against a real AWS account, and a few operational extras (S3 log storage, InfluxDB usage
-statistics, request dumping). See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the full list and
+Known gaps: SAML authentication (fails at startup with a migration message), Thymeleaf templates in
+`proxy.template-path` (MiniJinja only) and Redis Sentinel/TLS; the ECS backend has not been validated against
+a real AWS account, and a few operational extras (S3 log storage, InfluxDB usage statistics, request
+dumping). The security review and the fixes it led to are in [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md). See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the full list and
 [docs/PROGRESS.md](docs/PROGRESS.md) for the state of the rewrite.
 
 ## Documentation
@@ -74,6 +84,12 @@ statistics, request dumping). See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)
   every deviation.
 * [docs/MIGRATION.md](docs/MIGRATION.md) — how to move an existing ShinyProxy deployment to this build.
 * [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — how the crates map onto the Java layering.
+* [docs/HARDENING.md](docs/HARDENING.md) — **read this before you put a server on the internet**: limits, reverse
+  proxy, isolation of the apps.
+* [docs/API.md](docs/API.md) — using the API from scripts and AI agents.
+* [AGENTS.md](AGENTS.md) — the guide to this repository for AI agents and new contributors.
+* [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md) — the security review, the fixes it led to and the
+  remaining recommendations, plus a verified feature-parity inventory.
 * [docs/TESTING.md](docs/TESTING.md) — how to run the test suites, including the ones that need Docker,
   Kubernetes, Redis or LDAP.
 * [docs/PROGRESS.md](docs/PROGRESS.md) — phases, test inventory and what is left.

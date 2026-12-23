@@ -39,6 +39,7 @@ async fn custom_index_template_reads_template_properties() {
   <span class="type">{{ app.templateProperties.type }}</span>
   <span class="icon">{{ getTemplateProperty(app.id, 'icon') }}</span>
   <span class="startup">{{ templateProperties[app.id]['startup-time'] }}</span>
+  <span class="note">{{ get_template_property(app.id, 'note') }}</span>
   <span class="missing">{{ get_template_property(app.id, 'nope', 'fallback') }}</span>
 </div>
 {% endfor %}
@@ -61,6 +62,7 @@ proxy:
       container-image: openanalytics/shinyproxy-demo
       template-properties:
         category: energy
+        note: <script>alert(1)</script>
         type: shiny
         icon: fa-bolt
         startup-time: 20
@@ -99,10 +101,12 @@ proxy:
         "startup-time missing: {html}"
     );
     assert!(
+        !html.contains("<script>alert"),
+        "a property is text, not HTML: {html}"
+    );
+    assert!(
         html.contains(r#"<span class="missing">fallback</span>"#),
         "default missing: {html}"
     );
-
-    // Keep the rendered page for the walkthrough artifact when run with --nocapture.
-    eprintln!("--- rendered custom index ---\n{html}\n--- end ---");
+    instance.stop();
 }

@@ -9,9 +9,9 @@ on:
       - "v*"
   workflow_dispatch:
 
+# each job gets only what it needs: the builds read, the image job pushes packages, the release job writes
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -29,14 +29,14 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install toolchain
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup target add ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
 
@@ -62,7 +62,7 @@ jobs:
       - name: Check the binary runs
         run: ./target/${{ matrix.target }}/release/shinyproxy --version
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: shinyproxy-${{ matrix.target }}
           path: dist/*.tar.gz*
@@ -70,13 +70,16 @@ jobs:
   image:
     name: Container image
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to the registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -87,7 +90,7 @@ jobs:
         run: echo "IMAGE_NAME=ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -102,15 +105,22 @@ jobs:
     name: GitHub release
     needs: [binaries, image]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     if: always() && github.event_name == 'push' && needs.binaries.result == 'success'
     steps:
-      - uses: actions/download-artifact@v4
+      # Only the binary tarballs. docker/build-push-action also uploads a
+      # `*.dockerbuild` cache artifact; download-artifact cannot extract it and
+      # fails the release if it is included (see run 31983577375).
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
+          pattern: shinyproxy-*
+          if-no-files-found: error
 
       - name: Attach the artifacts to the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*
           draft: true

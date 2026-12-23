@@ -21,11 +21,9 @@
 
 //! Identifiers of this server and of its configuration (`IdentifierService` in the Java code).
 
-use serde_json::Value;
 use uuid::Uuid;
 
 use crate::config::RawConfig;
-use crate::util::sha1_of_value;
 
 /// Instance id used when no configuration file is present (matches the Java implementation).
 pub const UNKNOWN_INSTANCE_ID: &str = "unknown-instance-id";
@@ -58,11 +56,11 @@ impl Identifiers {
             _ => Uuid::new_v4().to_string(),
         };
 
-        let instance_id = match &config.file_tree {
-            Some(tree) => instance_id_of(tree),
-            // Only happens when no configuration file exists (e.g. the demo profile, or in tests).
-            None => UNKNOWN_INSTANCE_ID.to_string(),
-        };
+        // there is no hash when no configuration file exists (e.g. the demo profile, or in tests)
+        let instance_id = config
+            .file_hash
+            .clone()
+            .unwrap_or_else(|| UNKNOWN_INSTANCE_ID.to_string());
 
         Identifiers {
             runtime_id,
@@ -91,11 +89,6 @@ impl Identifiers {
             tracing::info!("ShinyProxy version:                     {version}");
         }
     }
-}
-
-/// Instance id of a parsed configuration tree.
-pub fn instance_id_of(tree: &Value) -> String {
-    sha1_of_value(tree)
 }
 
 #[cfg(test)]

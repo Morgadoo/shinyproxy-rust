@@ -197,7 +197,7 @@ impl OpenIdAuthenticationBackend {
             form.push(("code_verifier", verifier.to_string()));
         }
 
-        let client = reqwest::Client::new();
+        let client = crate::util::http_client();
         let mut request = client.post(&self.token_url).form(&form);
         // the client secret is sent with basic authentication, as Spring's default does
         if let Some(secret) = &self.client_secret {
@@ -227,7 +227,7 @@ impl OpenIdAuthenticationBackend {
             ("client_id", self.client_id.clone()),
         ];
 
-        let client = reqwest::Client::new();
+        let client = crate::util::http_client();
         let mut request = client.post(&self.token_url).form(&form);
         if let Some(secret) = &self.client_secret {
             request = request.basic_auth(&self.client_id, Some(secret));
@@ -248,7 +248,7 @@ impl OpenIdAuthenticationBackend {
         })
     }
 
-    /// Reads the claims of an id token, verifying its signature when a JWKS endpoint is configured.
+    /// Reads the claims of an id token after verifying its signature with the keys of `jwks-url`.
     pub async fn id_token_claims(
         &self,
         id_token: &str,
@@ -256,14 +256,14 @@ impl OpenIdAuthenticationBackend {
     ) -> Result<BTreeMap<String, serde_json::Value>, AuthError> {
         let claims = match &self.jwks_url {
             Some(jwks_url) => self.verify_with_jwks(id_token, jwks_url).await?,
+            // without the keys of the provider the token cannot be verified, and an unverified token
+            // must not log anybody in (Spring fails with `missing_signature_verifier` as well)
             None => {
-                // without a JWKS endpoint the token cannot be verified; the claims are still read, and
-                // the warning says why that is not enough on its own
-                tracing::warn!(
-                    "proxy.openid.jwks-url is not configured, the signature of the id token is not \
+                return Err(AuthError::Backend(
+                    "proxy.openid.jwks-url is not configured, so the signature of the id token cannot be \
                      verified"
-                );
-                decode_claims_without_verification(id_token)?
+                        .to_string(),
+                ))
             }
         };
 
@@ -314,6 +314,7 @@ impl OpenIdAuthenticationBackend {
 
         let mut validation = jsonwebtoken::Validation::new(algorithm);
         validation.set_audience(std::slice::from_ref(&self.client_id));
+        validation.set_required_spec_claims(&["exp", "aud"]);
         let token = jsonwebtoken::decode::<BTreeMap<String, serde_json::Value>>(
             id_token,
             &decoding_key,
@@ -331,7 +332,7 @@ impl OpenIdAuthenticationBackend {
         let Some(url) = &self.userinfo_url else {
             return Ok(BTreeMap::new());
         };
-        let response = reqwest::Client::new()
+        let response = crate::util::http_client()
             .get(url)
             .bearer_auth(access_token)
             .send()
@@ -356,6 +357,13 @@ impl OpenIdAuthenticationBackend {
         id_claims: &BTreeMap<String, serde_json::Value>,
         userinfo_claims: &BTreeMap<String, serde_json::Value>,
     ) -> Result<AuthenticatedUser, AuthError> {
+        // the user info has to be about the user of the id token (OpenID Connect Core 5.3.2)
+        let subject = userinfo_claims.get("sub");
+        if subject.is_some() && subject != id_claims.get("sub") {
+            return Err(AuthError::Backend(
+                "the user info is about another user than the id token".to_string(),
+            ));
+        }
         let mut attributes: BTreeMap<String, serde_json::Value> = id_claims.clone();
         for (name, value) in userinfo_claims {
             attributes.insert(name.clone(), value.clone());
@@ -487,22 +495,6 @@ pub fn parse_roles_claim(claim: Option<&serde_json::Value>) -> Vec<String> {
         }
         Some(_) => Vec::new(),
     }
-}
-
-/// Reads the claims of a JWT without verifying its signature.
-fn decode_claims_without_verification(
-    token: &str,
-) -> Result<BTreeMap<String, serde_json::Value>, AuthError> {
-    use base64::Engine;
-    let payload = token
-        .split('.')
-        .nth(1)
-        .ok_or_else(|| AuthError::Backend("invalid id token".to_string()))?;
-    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .map_err(|error| AuthError::Backend(format!("invalid id token: {error}")))?;
-    serde_json::from_slice(&decoded)
-        .map_err(|error| AuthError::Backend(format!("invalid id token: {error}")))
 }
 
 /// A random string of the given length, used for `state`, `nonce` and the PKCE verifier.

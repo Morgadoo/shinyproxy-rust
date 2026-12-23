@@ -1,6 +1,6 @@
 # Migrating from the Java ShinyProxy
 
-This build is a drop-in replacement for ShinyProxy 3.2.4: it reads the same `application.yml`, serves the same
+This build is a drop-in replacement for ShinyProxy 3.2.6: it reads the same `application.yml`, serves the same
 routes and pages, and creates containers with the same names, labels and environment variables. In most
 deployments the migration is *replace the jar with the binary*. This page lists everything that needs
 attention; the full behaviour comparison lives in [COMPATIBILITY.md](COMPATIBILITY.md).
@@ -9,7 +9,7 @@ attention; the full behaviour comparison lives in [COMPATIBILITY.md](COMPATIBILI
 
 ```sh
 # before
-java -jar shinyproxy-3.2.4.jar
+java -jar shinyproxy-3.2.6.jar
 
 # after
 ./shinyproxy                                     # reads ./application.yml
@@ -34,6 +34,21 @@ Everything else stays the same: the port, the context path, the cookies, the con
 3. **Check the startup output.** Every property that is not understood is reported as a warning, and the
    configurations that the Java implementation refuses are refused here with the same messages. A
    configuration that starts without warnings is fully understood.
+
+## What changed with ShinyProxy 3.2.5 and 3.2.6
+
+Both releases are library upgrades (Spring Boot 4, Spring Security 7, Jackson 3) without new features. These are
+the consequences that can be seen from outside; this build has all of them:
+
+* **URLs with a slash at the end are other URLs.** `/admin/`, `/login/` or `/api/proxy/` answer 404. Only the app
+  pages (`/app/{app}/`) accept both.
+* **The instance id changes when the configuration has YAML 1.1 values.** `yes`, `on`, `~`, `True`, `0x1F`, `017` or
+  `.5` without quotes are strings for the hash now. Apps that were started before the upgrade are then only
+  recovered with `proxy.recover-running-proxies-from-different-config: true`.
+* The settings `spring.session.redis.*` are called `spring.session.data.redis.*` (not used by this build).
+
+Upgrading from an older version of *this* build: the instance id also changes when a text in the configuration is
+longer than 80 characters. Older versions computed another id than Java for those.
 
 ## Things that are not supported
 

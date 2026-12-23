@@ -259,6 +259,14 @@ impl ProxySharingDispatcher {
         }
     }
 
+    fn is_pending(&self, proxy_id: &str) -> bool {
+        self.pending
+            .lock()
+            .expect("the pending list is not poisoned")
+            .iter()
+            .any(|id| id == proxy_id)
+    }
+
     /// Forgets a user that is no longer waiting.
     pub fn remove_pending(&self, proxy_id: &str) {
         self.pending
@@ -285,6 +293,9 @@ impl ProxySharingDispatcher {
                 .max(1);
             for attempt in 0..iterations {
                 tokio::time::sleep(SEAT_WAIT_STEP).await;
+                if !self.is_pending(&proxy.id) {
+                    return Err("The app was stopped while it was waiting for a seat".to_string());
+                }
                 seat = self.seats.claim_seat(&proxy.id);
                 if seat.is_some() {
                     tracing::info!("Seat available attempt: {attempt} [proxyId: {}]", proxy.id);
@@ -493,7 +504,7 @@ mod tests {
         delegate_proxy.add_runtime_value(
             crate::model::runtime_value::RuntimeValue::string(
                 &crate::model::runtime_value::PUBLIC_PATH,
-                "/api/route/delegate-1/",
+                "/app_proxy/delegate-1/",
             ),
             true,
         );
@@ -535,7 +546,7 @@ mod tests {
                 .runtime_values
                 .value_string(&crate::model::runtime_value::PUBLIC_PATH)
                 .as_deref(),
-            Some("/api/route/delegate-1/")
+            Some("/app_proxy/delegate-1/")
         );
         let seat_id = started
             .runtime_values

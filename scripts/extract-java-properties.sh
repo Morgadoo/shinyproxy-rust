@@ -5,9 +5,9 @@
 # inventory that docs/CONFIGURATION.md is curated from. The Java sources are no longer part of this
 # repository (they were removed once the rewrite was complete), so it scans two checkouts:
 #   1. the Java ShinyProxy (default: /tmp/sp, override with $2), cloned with:
-#        git clone --depth 1 --branch v3.2.4 https://github.com/openanalytics/shinyproxy.git /tmp/sp
+#        git clone --depth 1 --branch v3.2.6 https://github.com/openanalytics/shinyproxy.git /tmp/sp
 #   2. the ContainerProxy engine (default: /tmp/cp, override with $1), cloned with:
-#        git clone --depth 1 --branch v1.2.4 https://github.com/openanalytics/containerproxy.git /tmp/cp
+#        git clone --depth 1 --branch v1.2.6 https://github.com/openanalytics/containerproxy.git /tmp/cp
 #
 # Usage: scripts/extract-java-properties.sh [path-to-containerproxy-checkout] [path-to-shinyproxy-checkout]
 set -euo pipefail

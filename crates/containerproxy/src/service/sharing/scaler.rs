@@ -77,7 +77,7 @@ pub struct ProxySharingScaler {
     identifiers: Identifiers,
     leader: Arc<dyn LeaderService>,
     settings: Arc<Settings>,
-    /// Where the seats of the app are published (`/api/route/`).
+    /// Where the seats of the app are published (`/app_proxy/`).
     public_path_prefix: String,
     /// How many users are waiting for a seat, reported by the dispatcher.
     pending_users: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -656,7 +656,7 @@ impl ProxySharingScaler {
         self.reconcile().await;
     }
 
-    /// The public path of a delegate proxy (`/api/route/{id}/`).
+    /// The public path of a delegate proxy (`/app_proxy/{id}/`).
     fn public_path(&self, delegate_proxy_id: &str) -> String {
         format!("{}{delegate_proxy_id}/", self.public_path_prefix)
     }
@@ -703,7 +703,7 @@ impl ProxySharingScaler {
     /// Waits until the container of a delegate proxy answers.
     async fn wait_until_reachable(&self, proxy: &Proxy) -> bool {
         let timeout =
-            Duration::from_millis(self.settings.proxy.container_wait_timeout_ms().max(1) as u64);
+            Duration::from_millis(self.settings.proxy.container_wait_time_ms().max(1) as u64);
         crate::service::proxy_service::wait_until_reachable(proxy, timeout).await
     }
 }

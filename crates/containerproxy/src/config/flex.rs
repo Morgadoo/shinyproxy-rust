@@ -27,7 +27,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -219,41 +219,11 @@ impl From<StringList> for Vec<String> {
 #[serde(transparent)]
 pub struct StringMap(pub BTreeMap<String, String>);
 
-impl StringMap {
-    /// An empty map.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The contained entries.
-    pub fn inner(&self) -> &BTreeMap<String, String> {
-        &self.0
-    }
-}
-
 impl Deref for StringMap {
     type Target = BTreeMap<String, String>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
-    }
-}
-
-impl DerefMut for StringMap {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-impl From<StringMap> for BTreeMap<String, String> {
-    fn from(value: StringMap) -> Self {
-        value.0
-    }
-}
-
-impl From<BTreeMap<String, String>> for StringMap {
-    fn from(value: BTreeMap<String, String>) -> Self {
-        StringMap(value)
     }
 }
 

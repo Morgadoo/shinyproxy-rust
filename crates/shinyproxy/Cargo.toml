@@ -26,6 +26,8 @@ anyhow.workspace = true
 base64.workspace = true
 dashmap.workspace = true
 futures.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 lettre.workspace = true
 url.workspace = true
 uuid.workspace = true
@@ -38,6 +40,7 @@ axum.workspace = true
 axum-extra.workspace = true
 minijinja.workspace = true
 tokio-util.workspace = true
+rlimit.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tower-sessions.workspace = true
@@ -56,8 +59,8 @@ criterion.workspace = true
 proptest.workspace = true
 redis.workspace = true
 jsonwebtoken.workspace = true
-rsa = { version = "0.9", features = ["pem"] }
-rand_old = { package = "rand", version = "0.8" }
+rsa = "0.10"
+rand_rsa = { package = "rand", version = "0.10" }
 base64.workspace = true
 tracing-subscriber.workspace = true
 insta.workspace = true

@@ -34,18 +34,21 @@
 //! The proxies are stored as the JSON of [`Proxy::internal_json`], which is the document the Java
 //! implementation writes as well (`Views.Internal`), so both implementations can read each other's state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 
+use dashmap::DashMap;
 use redis::Commands;
 
+use super::redis_connection::{Connections, PooledConnection};
 use super::{HeartbeatStore, ProxyStore};
 use crate::model::proxy::Proxy;
 use crate::model::runtime_value::RuntimeValueRegistry;
 
-/// The stores of one realm, sharing one connection pool.
+/// The stores of one realm, sharing their connections.
 #[derive(Clone)]
 pub struct RedisStores {
-    client: redis::Client,
+    connections: Connections,
     /// `shinyproxy_{realmId}` (without a realm: `shinyproxy_`, as in Java, where the realm is null).
     prefix: String,
     /// The runtime value keys, needed to read a proxy back.
@@ -68,25 +71,49 @@ impl RedisStores {
         realm_id: Option<&str>,
         registry: std::sync::Arc<RuntimeValueRegistry>,
     ) -> Result<Self, String> {
+        // the URL carries the password, so only the redacted form is ever shown
+        let shown = Self::redacted(url);
         let client = redis::Client::open(url)
-            .map_err(|error| format!("cannot use the Redis URL '{url}': {error}"))?;
+            .map_err(|error| format!("cannot use the Redis URL '{shown}': {error}"))?;
         // fail at startup when Redis is not reachable, as the Java implementation does
-        let mut connection = client
-            .get_connection()
-            .map_err(|error| format!("cannot connect to Redis ({url}): {error}"))?;
+        let connections = Connections::new(client);
+        let mut connection = connections
+            .pooled()
+            .map_err(|error| format!("cannot connect to Redis ({shown}): {error}"))?;
         redis::cmd("PING")
             .query::<String>(&mut connection)
-            .map_err(|error| format!("cannot talk to Redis ({url}): {error}"))?;
+            .map_err(|error| format!("cannot talk to Redis ({shown}): {error}"))?;
 
+        drop(connection);
         Ok(RedisStores {
-            client,
+            connections,
             prefix: format!("shinyproxy_{}", realm_id.unwrap_or_default()),
             registry,
         })
     }
 
+    /// A Redis URL without its credentials, for logs and error messages.
+    pub fn redacted(url: &str) -> String {
+        match url.split_once("://") {
+            Some((scheme, rest)) => match rest.split_once('@') {
+                Some((_, address)) => format!("{scheme}://***@{address}"),
+                None => url.to_string(),
+            },
+            None => url.to_string(),
+        }
+    }
+
     /// The URL of a `spring.data.redis.*` configuration.
+    ///
+    /// The credentials are percent-encoded, so that a password with `@`, `/`, `#` or `?` neither breaks the
+    /// URL nor ends up in the host part of an error message.
     pub fn url_of(settings: &crate::config::Settings) -> String {
+        const USERINFO: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+            .remove(b'-')
+            .remove(b'.')
+            .remove(b'_')
+            .remove(b'~');
+        let encode = |text: &str| percent_encoding::utf8_percent_encode(text, USERINFO).to_string();
         let redis = &settings.spring.data.redis;
         let host = redis
             .host
@@ -94,8 +121,8 @@ impl RedisStores {
             .unwrap_or_else(|| "localhost".to_string());
         let port = redis.port.map(|value| value.0).unwrap_or(6379);
         let database = redis.database.map(|value| value.0).unwrap_or(0);
-        let password = redis.password.clone().unwrap_or_default();
-        let username = redis.username.clone().unwrap_or_default();
+        let password = encode(redis.password.as_deref().unwrap_or_default());
+        let username = encode(redis.username.as_deref().unwrap_or_default());
 
         let credentials = match (username.is_empty(), password.is_empty()) {
             (true, true) => String::new(),
@@ -127,8 +154,8 @@ impl RedisStores {
     }
 
     /// A connection, or `None` when Redis is unreachable (which is logged).
-    fn connection(&self) -> Option<redis::Connection> {
-        match self.client.get_connection() {
+    fn connection(&self) -> Option<PooledConnection> {
+        match self.connections.pooled() {
             Ok(connection) => Some(connection),
             Err(error) => {
                 tracing::error!("cannot connect to Redis: {error}");
@@ -141,6 +168,8 @@ impl RedisStores {
     pub fn proxy_store(&self) -> RedisProxyStore {
         RedisProxyStore {
             stores: self.clone(),
+            parsed: Arc::default(),
+            shared_targets: Arc::default(),
         }
     }
 
@@ -178,6 +207,7 @@ impl RedisStores {
     pub fn heartbeat_store(&self) -> RedisHeartbeatStore {
         RedisHeartbeatStore {
             stores: self.clone(),
+            buffer: Arc::default(),
         }
     }
 }
@@ -186,7 +216,16 @@ impl RedisStores {
 #[derive(Debug, Clone)]
 pub struct RedisProxyStore {
     stores: RedisStores,
+    /// Proxy id to the document that was read last and the proxy it describes. Redis stays the only truth: the
+    /// document is read for every request, this only saves parsing the same bytes again.
+    parsed: Arc<DashMap<String, (String, Arc<Proxy>)>>,
+    /// User and target id to a proxy id, for the apps whose container has another id (pre-initialized
+    /// containers). Only a hint: the proxy it leads to is checked.
+    shared_targets: Arc<DashMap<(String, String), String>>,
 }
+
+/// The caches are cleared when they reach this size, so the apps of a long uptime do not add up.
+const MAX_CACHED: usize = 10_000;
 
 impl RedisProxyStore {
     /// Reads a proxy from its JSON document.
@@ -205,8 +244,38 @@ impl RedisProxyStore {
             }
         }
     }
+
+    /// Reads a proxy without blocking the thread, and without parsing a document that did not change.
+    async fn read(&self, proxy_id: &str) -> Option<Arc<Proxy>> {
+        let mut command = redis::cmd("HGET");
+        command.arg(self.stores.proxies_key()).arg(proxy_id);
+        let document: Option<String> = match self.stores.connections.query(&command).await {
+            Ok(document) => document,
+            Err(error) => {
+                tracing::error!("cannot read a proxy from Redis: {error}");
+                return None;
+            }
+        };
+        let Some(document) = document else {
+            self.parsed.remove(proxy_id);
+            return None;
+        };
+        if let Some(entry) = self.parsed.get(proxy_id) {
+            if entry.value().0 == document {
+                return Some(entry.value().1.clone());
+            }
+        }
+        let proxy = Arc::new(self.parse(&document)?);
+        if self.parsed.len() >= MAX_CACHED {
+            self.parsed.clear();
+        }
+        self.parsed
+            .insert(proxy_id.to_string(), (document, proxy.clone()));
+        Some(proxy)
+    }
 }
 
+#[async_trait::async_trait]
 impl ProxyStore for RedisProxyStore {
     fn all_proxies(&self) -> Vec<Proxy> {
         let Some(mut connection) = self.stores.connection() else {
@@ -244,6 +313,7 @@ impl ProxyStore for RedisProxyStore {
         let Some(mut connection) = self.stores.connection() else {
             return;
         };
+        self.parsed.remove(&proxy.id);
         let _: Result<(), _> = connection.hdel(self.stores.proxies_key(), &proxy.id);
         if let Some(user_id) = &proxy.user_id {
             let _: Result<(), _> = connection.srem(self.stores.user_key(user_id), &proxy.id);
@@ -258,6 +328,53 @@ impl ProxyStore for RedisProxyStore {
         document
             .as_deref()
             .and_then(|document| self.parse(document))
+    }
+
+    async fn shared_proxy(&self, proxy_id: &str) -> Option<Arc<Proxy>> {
+        self.read(proxy_id).await
+    }
+
+    async fn shared_user_proxies(&self, user_id: &str) -> Vec<Arc<Proxy>> {
+        let mut command = redis::cmd("SMEMBERS");
+        command.arg(self.stores.user_key(user_id));
+        let ids: Vec<String> = match self.stores.connections.query(&command).await {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::error!("cannot read the proxies of a user from Redis: {error}");
+                return Vec::new();
+            }
+        };
+        // the commands share the connection, so this is one round trip
+        futures::future::join_all(ids.iter().map(|id| self.read(id)))
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    async fn user_proxy_by_target(&self, user_id: &str, target_id: &str) -> Option<Arc<Proxy>> {
+        let matches = |proxy: &Proxy| {
+            proxy.target_id() == target_id && proxy.user_id.as_deref() == Some(user_id)
+        };
+
+        // the target of an app is the app itself, unless it uses a pre-initialized container
+        let shared = (user_id.to_string(), target_id.to_string());
+        let known = self.shared_targets.get(&shared).map(|id| id.clone());
+        let proxy_id = known.as_deref().unwrap_or(target_id);
+        if let Some(proxy) = self.read(proxy_id).await.filter(|proxy| matches(proxy)) {
+            return Some(proxy);
+        }
+
+        let proxies = self.shared_user_proxies(user_id).await;
+        let Some(proxy) = proxies.into_iter().find(|proxy| matches(proxy)) else {
+            self.shared_targets.remove(&shared);
+            return None;
+        };
+        if self.shared_targets.len() >= MAX_CACHED {
+            self.shared_targets.clear();
+        }
+        self.shared_targets.insert(shared, proxy.id.clone());
+        Some(proxy)
     }
 
     fn user_proxies(&self, user_id: &str) -> Vec<Proxy> {
@@ -283,27 +400,96 @@ impl ProxyStore for RedisProxyStore {
 }
 
 /// Keeps the heartbeats in Redis.
+///
+/// Every request to an app is a heartbeat, so an app can have thousands per second while a timeout is
+/// measured in seconds. The first heartbeat is written at once and the ones that follow within
+/// [`HEARTBEAT_INTERVAL`] are written together at its end, so Redis is at most that much behind and the last
+/// heartbeat of an app is never lost. The writes happen in the background, as in Java (`@Async`).
 #[derive(Debug, Clone)]
 pub struct RedisHeartbeatStore {
     stores: RedisStores,
+    buffer: Arc<Mutex<HeartbeatBuffer>>,
+}
+
+#[derive(Debug, Default)]
+struct HeartbeatBuffer {
+    /// The heartbeats that still have to be written.
+    pending: HashMap<String, i64>,
+    /// Whether a task is running that writes them.
+    writing: bool,
+}
+
+/// How often the heartbeats are written.
+const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl RedisHeartbeatStore {
+    fn buffer(&self) -> std::sync::MutexGuard<'_, HeartbeatBuffer> {
+        self.buffer.lock().expect("heartbeat lock")
+    }
+
+    /// Writes the heartbeats until there were none for one interval.
+    async fn write_pending(self) {
+        loop {
+            let heartbeats = {
+                let mut buffer = self.buffer();
+                if buffer.pending.is_empty() {
+                    buffer.writing = false;
+                    return;
+                }
+                std::mem::take(&mut buffer.pending)
+            };
+            let mut command = redis::cmd("HSET");
+            command.arg(self.stores.heartbeats_key());
+            for (proxy_id, timestamp) in &heartbeats {
+                command.arg(proxy_id).arg(*timestamp);
+            }
+            if let Err(error) = self.stores.connections.query::<()>(&command).await {
+                tracing::error!("cannot write the heartbeats to Redis: {error}");
+                // they are tried again, unless there is a newer one
+                let mut buffer = self.buffer();
+                for (proxy_id, timestamp) in heartbeats {
+                    buffer.pending.entry(proxy_id).or_insert(timestamp);
+                }
+            }
+            tokio::time::sleep(HEARTBEAT_INTERVAL).await;
+        }
+    }
 }
 
 impl HeartbeatStore for RedisHeartbeatStore {
     fn update(&self, proxy_id: &str, timestamp: i64) {
-        let Some(mut connection) = self.stores.connection() else {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // nothing to run in the background without a runtime
+            if let Some(mut connection) = self.stores.connection() {
+                let _: Result<(), _> =
+                    connection.hset(self.stores.heartbeats_key(), proxy_id, timestamp);
+            }
             return;
         };
-        let _: Result<(), _> = connection.hset(self.stores.heartbeats_key(), proxy_id, timestamp);
+        let mut buffer = self.buffer();
+        match buffer.pending.get_mut(proxy_id) {
+            Some(pending) => *pending = (*pending).max(timestamp),
+            None => {
+                buffer.pending.insert(proxy_id.to_string(), timestamp);
+            }
+        }
+        if !std::mem::replace(&mut buffer.writing, true) {
+            runtime.spawn(self.clone().write_pending());
+        }
     }
 
     fn get(&self, proxy_id: &str) -> Option<i64> {
-        let mut connection = self.stores.connection()?;
-        connection
-            .hget(self.stores.heartbeats_key(), proxy_id)
-            .unwrap_or_default()
+        let pending = self.buffer().pending.get(proxy_id).copied();
+        let stored: Option<i64> = self.stores.connection().and_then(|mut connection| {
+            connection
+                .hget(self.stores.heartbeats_key(), proxy_id)
+                .unwrap_or_default()
+        });
+        pending.max(stored)
     }
 
     fn remove(&self, proxy_id: &str) {
+        self.buffer().pending.remove(proxy_id);
         let Some(mut connection) = self.stores.connection() else {
             return;
         };
@@ -465,18 +651,15 @@ impl tower_sessions::SessionStore for RedisSessionStore {
             let key = self.key(&record.id);
             let document = serde_json::to_string(record)
                 .map_err(|error| tower_sessions::session_store::Error::Encode(error.to_string()))?;
-            let mut connection = self.connection().await?;
-            let created: bool = redis::cmd("SET")
+            let mut command = redis::cmd("SET");
+            command
                 .arg(&key)
                 .arg(document)
                 .arg("NX")
                 .arg("EXAT")
-                .arg(record.expiry_date.unix_timestamp())
-                .query_async(&mut connection)
-                .await
-                .map_err(|error| {
-                    tower_sessions::session_store::Error::Backend(error.to_string())
-                })?;
+                .arg(record.expiry_date.unix_timestamp());
+            // (when the command is repeated the session exists already, and gets another id)
+            let created: bool = self.query(&command).await?;
             if created {
                 return Ok(());
             }
@@ -490,15 +673,16 @@ impl tower_sessions::SessionStore for RedisSessionStore {
     ) -> tower_sessions::session_store::Result<()> {
         let document = serde_json::to_string(record)
             .map_err(|error| tower_sessions::session_store::Error::Encode(error.to_string()))?;
-        let mut connection = self.connection().await?;
-        let _: () = redis::cmd("SET")
+        // `XX`: only a session that still exists is updated. A request that loaded the session before
+        // the user logged out must not bring it back when it finishes (new sessions use `create`).
+        let mut command = redis::cmd("SET");
+        command
             .arg(self.key(&record.id))
             .arg(document)
             .arg("EXAT")
             .arg(record.expiry_date.unix_timestamp())
-            .query_async(&mut connection)
-            .await
-            .map_err(|error| tower_sessions::session_store::Error::Backend(error.to_string()))?;
+            .arg("XX");
+        let _: Option<String> = self.query(&command).await?;
         Ok(())
     }
 
@@ -506,12 +690,7 @@ impl tower_sessions::SessionStore for RedisSessionStore {
         &self,
         id: &tower_sessions::session::Id,
     ) -> tower_sessions::session_store::Result<Option<tower_sessions::session::Record>> {
-        let mut connection = self.connection().await?;
-        let document: Option<String> = redis::cmd("GET")
-            .arg(self.key(id))
-            .query_async(&mut connection)
-            .await
-            .map_err(|error| tower_sessions::session_store::Error::Backend(error.to_string()))?;
+        let document: Option<String> = self.query(redis::cmd("GET").arg(self.key(id))).await?;
         let Some(document) = document else {
             return Ok(None);
         };
@@ -530,13 +709,7 @@ impl tower_sessions::SessionStore for RedisSessionStore {
         &self,
         id: &tower_sessions::session::Id,
     ) -> tower_sessions::session_store::Result<()> {
-        let mut connection = self.connection().await?;
-        let _: () = redis::cmd("DEL")
-            .arg(self.key(id))
-            .query_async(&mut connection)
-            .await
-            .map_err(|error| tower_sessions::session_store::Error::Backend(error.to_string()))?;
-        Ok(())
+        self.query(redis::cmd("DEL").arg(self.key(id))).await
     }
 }
 
@@ -550,13 +723,6 @@ impl RedisSessionStore {
         &self,
         active_window: std::time::Duration,
     ) -> Result<(i64, i64), String> {
-        let mut connection = self
-            .stores
-            .client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(|error| error.to_string())?;
-
         // SCAN instead of KEYS, which the Java implementation warns about
         let pattern = format!("{}:*", self.namespace);
         let mut cursor: u64 = 0;
@@ -565,23 +731,30 @@ impl RedisSessionStore {
         let now = time::OffsetDateTime::now_utc();
 
         loop {
-            let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
-                .arg(cursor)
+            let mut scan = redis::cmd("SCAN");
+            scan.arg(cursor)
                 .arg("MATCH")
                 .arg(&pattern)
                 .arg("COUNT")
-                .arg(100)
-                .query_async(&mut connection)
+                .arg(100);
+            let (next, keys): (u64, Vec<String>) = self
+                .stores
+                .connections
+                .query(&scan)
                 .await
                 .map_err(|error| error.to_string())?;
 
-            for key in keys {
-                let document: Option<String> = redis::cmd("GET")
-                    .arg(&key)
-                    .query_async(&mut connection)
+            // the sessions of a page are read in one round trip
+            let documents: Vec<Option<String>> = if keys.is_empty() {
+                Vec::new()
+            } else {
+                self.stores
+                    .connections
+                    .query(redis::cmd("MGET").arg(&keys))
                     .await
-                    .map_err(|error| error.to_string())?;
-                let Some(document) = document else { continue };
+                    .map_err(|error| error.to_string())?
+            };
+            for document in documents.into_iter().flatten() {
                 let Ok(record) = serde_json::from_str::<tower_sessions::session::Record>(&document)
                 else {
                     continue;
@@ -619,32 +792,29 @@ impl RedisSessionStore {
 
     /// Moves the expiry of a session forward (`reActivateSession`).
     pub async fn extend(&self, session_id: &str) -> Result<(), String> {
-        let mut connection = self
-            .stores
-            .client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(|error| error.to_string())?;
         let key = format!("{}:{session_id}", self.namespace);
         // the session document keeps its own expiry date, which the next request refreshes; extending the
         // key is enough to keep the session from disappearing while the app is being used
-        let _: () = redis::cmd("EXPIRE")
+        let mut command = redis::cmd("EXPIRE");
+        command
             .arg(&key)
             .arg(self.session_timeout.whole_seconds().max(1))
-            .arg("XX")
-            .query_async(&mut connection)
+            .arg("XX");
+        self.stores
+            .connections
+            .query(&command)
             .await
-            .map_err(|error| error.to_string())?;
-        Ok(())
+            .map_err(|error| error.to_string())
     }
 
-    /// An asynchronous connection to Redis.
-    async fn connection(
+    /// Runs a command on the shared connection.
+    async fn query<T: redis::FromRedisValue>(
         &self,
-    ) -> tower_sessions::session_store::Result<redis::aio::MultiplexedConnection> {
+        command: &redis::Cmd,
+    ) -> tower_sessions::session_store::Result<T> {
         self.stores
-            .client
-            .get_multiplexed_async_connection()
+            .connections
+            .query(command)
             .await
             .map_err(|error| tower_sessions::session_store::Error::Backend(error.to_string()))
     }
@@ -686,7 +856,7 @@ impl RedisSeatStore {
     }
 
     /// Writes a seat.
-    fn put(&self, connection: &mut redis::Connection, seat: &crate::service::sharing::Seat) {
+    fn put(&self, connection: &mut PooledConnection, seat: &crate::service::sharing::Seat) {
         let Ok(document) = serde_json::to_string(seat) else {
             return;
         };
@@ -1055,6 +1225,14 @@ impl RedisVersionStore {
     }
 }
 
+/// Renews the lock `KEYS[1]` for `ARGV[2]` seconds when `ARGV[1]` holds it; answers 1 when it did.
+const RENEW_IF_OWNER: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then \
+     return redis.call('EXPIRE', KEYS[1], ARGV[2]) else return 0 end";
+
+/// Deletes the lock `KEYS[1]` when `ARGV[1]` holds it.
+const DELETE_IF_OWNER: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then \
+     return redis.call('DEL', KEYS[1]) else return 0 end";
+
 /// A lock in Redis, used to elect the leader of a realm (`RedisLockRegistry`).
 ///
 /// The key `shinyproxy_{realmId}__leader` holds the runtime id of the leader and expires, so a server that
@@ -1094,19 +1272,18 @@ impl RedisLock {
             return true;
         }
 
-        // renew it when this server holds it
-        let holder: Option<String> = redis::cmd("GET")
+        // renew it when this server holds it; checking and renewing is one step (a script), otherwise
+        // the lock could expire and be taken by another server in between, and this one would renew
+        // the lock of the other server and believe it is the leader too
+        let renewed: i64 = redis::cmd("EVAL")
+            .arg(RENEW_IF_OWNER)
+            .arg(1)
             .arg(&self.key)
+            .arg(owner)
+            .arg(seconds)
             .query(&mut connection)
-            .unwrap_or_default();
-        if holder.as_deref() == Some(owner) {
-            let _: Result<(), _> = redis::cmd("EXPIRE")
-                .arg(&self.key)
-                .arg(seconds)
-                .query(&mut connection);
-            return true;
-        }
-        false
+            .unwrap_or(0);
+        renewed == 1
     }
 
     /// Releases the lock when this owner holds it.
@@ -1114,13 +1291,13 @@ impl RedisLock {
         let Some(mut connection) = self.stores.connection() else {
             return;
         };
-        let holder: Option<String> = redis::cmd("GET")
+        // one step, for the same reason: never delete the lock another server took in the meantime
+        let _: Result<i64, _> = redis::cmd("EVAL")
+            .arg(DELETE_IF_OWNER)
+            .arg(1)
             .arg(&self.key)
-            .query(&mut connection)
-            .unwrap_or_default();
-        if holder.as_deref() == Some(owner) {
-            let _: Result<(), _> = redis::cmd("DEL").arg(&self.key).query(&mut connection);
-        }
+            .arg(owner)
+            .query(&mut connection);
     }
 
     /// The current holder of the lock (used by tests).
@@ -1178,6 +1355,27 @@ mod tests {
     use crate::config::Settings;
 
     #[test]
+    fn the_leader_lock_only_acts_for_its_holder() {
+        let Some(stores) = test_stores("leader-lock") else {
+            return;
+        };
+        let lock = stores.leader_lock();
+        let ttl = std::time::Duration::from_secs(30);
+
+        assert!(lock.acquire("server-a", ttl));
+        // another server neither gets nor renews nor releases the lock of the holder
+        assert!(!lock.acquire("server-b", ttl));
+        lock.release("server-b");
+        assert_eq!(lock.holder().as_deref(), Some("server-a"));
+        // the holder renews and releases it
+        assert!(lock.acquire("server-a", ttl));
+        lock.release("server-a");
+        assert_eq!(lock.holder(), None);
+        assert!(lock.acquire("server-b", ttl));
+        lock.release("server-b");
+    }
+
+    #[test]
     fn builds_the_url_of_a_spring_configuration() {
         let settings: Settings = serde_yaml_ng::from_str(
             "spring:\n  data:\n    redis:\n      host: redis\n      port: 6380\n      \
@@ -1203,12 +1401,36 @@ mod tests {
             RedisStores::url_of(&settings),
             "redis://sp:secret@redis:6379/0"
         );
+
+        // special characters are encoded, and the credentials never reach a log line
+        let settings: Settings = serde_yaml_ng::from_str(
+            "spring:\n  data:\n    redis:\n      host: redis\n      password: 'p@ss/w#rd?'\n",
+        )
+        .expect("settings");
+        let url = RedisStores::url_of(&settings);
+        assert_eq!(url, "redis://:p%40ss%2Fw%23rd%3F@redis:6379/0");
+        assert_eq!(
+            redis::Client::open(url.as_str())
+                .unwrap()
+                .get_connection_info()
+                .redis
+                .password
+                .as_deref(),
+            Some("p@ss/w#rd?")
+        );
+        assert_eq!(RedisStores::redacted(&url), "redis://***@redis:6379/0");
+        assert_eq!(
+            RedisStores::redacted("redis://localhost:6379/0"),
+            "redis://localhost:6379/0"
+        );
     }
 
     #[test]
     fn uses_the_java_keys() {
         let stores = RedisStores {
-            client: redis::Client::open("redis://127.0.0.1/").expect("client"),
+            connections: Connections::new(
+                redis::Client::open("redis://127.0.0.1/").expect("client"),
+            ),
             prefix: "shinyproxy_my-realm".to_string(),
             registry: std::sync::Arc::new(RuntimeValueRegistry::engine()),
         };
@@ -1219,5 +1441,136 @@ mod tests {
         );
         assert_eq!(stores.heartbeats_key(), "shinyproxy_my-realm__heartbeats");
         assert_eq!(stores.ports_key(), "shinyproxy_my-realm__ports");
+    }
+
+    fn running(id: &str, user: &str, target: Option<&str>) -> Proxy {
+        let mut proxy = Proxy::new(id, crate::model::proxy::ProxyStatus::Up);
+        proxy.user_id = Some(user.to_string());
+        proxy.target_id = target.map(str::to_string);
+        proxy
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn finds_the_proxy_of_a_request_and_sees_every_change() {
+        let Some(stores) = test_stores("lookup") else {
+            return;
+        };
+        let store = stores.proxy_store();
+        // another server of the realm
+        let other = stores.proxy_store();
+        store.add_proxy(&running("own", "jack", None));
+        store.add_proxy(&running("shared-jack", "jack", Some("container")));
+        store.add_proxy(&running("shared-jeff", "jeff", Some("container")));
+
+        let find = |user: &'static str, target: &'static str| {
+            let store = &store;
+            async move { store.user_proxy_by_target(user, target).await }
+        };
+        for _ in 0..2 {
+            // the second round uses what the first one remembered
+            assert_eq!(find("jack", "own").await.unwrap().id, "own");
+            assert_eq!(find("jack", "container").await.unwrap().id, "shared-jack");
+            assert_eq!(find("jeff", "container").await.unwrap().id, "shared-jeff");
+            assert!(find("jeff", "own").await.is_none(), "jeff is not the owner");
+            assert!(find("jack", "nope").await.is_none());
+        }
+        // an unchanged document is parsed once
+        let (first, second) = (find("jack", "own").await, find("jack", "own").await);
+        assert!(Arc::ptr_eq(&first.unwrap(), &second.unwrap()));
+
+        // a change made by the other server is visible to the very next request
+        let mut stopping = running("own", "jack", None);
+        stopping.status = crate::model::proxy::ProxyStatus::Stopping;
+        other.update_proxy(&stopping);
+        assert_eq!(
+            find("jack", "own").await.unwrap().status,
+            crate::model::proxy::ProxyStatus::Stopping
+        );
+        other.remove_proxy(&stopping);
+        assert!(find("jack", "own").await.is_none());
+        other.remove_proxy(&running("shared-jack", "jack", None));
+        assert!(find("jack", "container").await.is_none());
+        stores.clear_for_tests();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn heartbeats_are_written_together_and_the_last_one_is_never_lost() {
+        let Some(stores) = test_stores("heartbeat-buffer") else {
+            return;
+        };
+        let store = stores.heartbeat_store();
+        let other = stores.heartbeat_store();
+        for timestamp in 1..=1000 {
+            store.update("a", timestamp);
+            store.update("b", timestamp * 2);
+            // this server knows them at once
+            assert_eq!(store.get("a"), Some(timestamp));
+        }
+        // every server knows them shortly after, although nothing else happens
+        tokio::time::sleep(HEARTBEAT_INTERVAL + std::time::Duration::from_millis(500)).await;
+        assert_eq!(other.get("a"), Some(1000));
+        assert_eq!(other.get("b"), Some(2000));
+
+        // the task ends when it is idle, and starts again
+        tokio::time::sleep(HEARTBEAT_INTERVAL).await;
+        assert!(!store.buffer().writing);
+        store.update("a", 3000);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            other.get("a"),
+            Some(3000),
+            "the first one is written at once"
+        );
+        store.remove("a");
+        assert_eq!(other.get("a"), None);
+        stores.clear_for_tests();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connections_are_reused_and_replaced_when_they_break() {
+        let Some(stores) = test_stores("connections") else {
+            return;
+        };
+        let store = stores.proxy_store();
+        store.add_proxy(&running("own", "jack", None));
+
+        let client_ids = |stores: RedisStores| async move {
+            let pooled: i64 = redis::cmd("CLIENT")
+                .arg("ID")
+                .query(&mut stores.connection().unwrap())
+                .unwrap();
+            let shared: i64 = stores
+                .connections
+                .query(redis::cmd("CLIENT").arg("ID"))
+                .await
+                .unwrap();
+            (pooled, shared)
+        };
+        let before = client_ids(stores.clone()).await;
+        for _ in 0..50 {
+            store.proxy("own").expect("the proxy");
+            store.user_proxy_by_target("jack", "own").await.unwrap();
+        }
+        assert_eq!(client_ids(stores.clone()).await, before);
+
+        // Redis closes both connections (a restart, an idle time-out)
+        let mut admin = stores.connection().unwrap();
+        let mut spare = stores.connection().unwrap();
+        let spare_id: i64 = redis::cmd("CLIENT").arg("ID").query(&mut spare).unwrap();
+        drop(spare);
+        for id in [before.1, spare_id] {
+            let _: i64 = redis::cmd("CLIENT")
+                .arg("KILL")
+                .arg("ID")
+                .arg(id)
+                .query(&mut admin)
+                .unwrap();
+        }
+        // the requests that follow do not notice
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert!(store.user_proxy_by_target("jack", "own").await.is_some());
+        assert!(store.proxy("own").is_some());
+        drop(admin);
+        stores.clear_for_tests();
     }
 }

@@ -34,8 +34,9 @@ need their service and are enabled with `SP_TEST_DOCKER=1`, `SP_TEST_K8S=1`, `SP
 | `containerproxy` unit | 290 | config tree/schema/loader/settings/warnings, canonical YAML, identifiers |
 | `containerproxy` golden | 2 | canonical YAML + SHA-1 vs Java reference output |
 | `containerproxy` dataplane (end to end) | 6 | streamed bodies, header forwarding, WebSocket + heartbeats, cache headers, injection, crashed app |
-| `shinyproxy` parity with Java 3.2.4 | 3 | 42 recorded answers of the Java implementation (pages, API, proxy paths, actuator, assets × anonymous/user/administrator) replayed and compared, the coverage of the fixture, and the guarantee that nothing run-specific leaks into it |
+| `shinyproxy` parity with Java 3.2.6 | 4 | 71 recorded answers of the Java implementation (pages, API, proxy paths, actuator, assets × anonymous/user/administrator) replayed and compared, the coverage of the fixture, and the guarantee that nothing run-specific leaks into it |
 | `shinyproxy` security review | 9 | the route × visitor matrix (anonymous, owner, other user, administrator), app actions of another user, header smuggling and CRLF, redirects that stay on this server, the CSRF token of the login form, the cookie and header settings, secrets never logged or exposed, and a session that stays alive while it is used |
+| `shinyproxy` abuse | 11 | the attacks on a public server: guessing passwords, forged addresses, floods of sessions, starts in a loop and in parallel, WebSockets after a logout, apps that are not up, slow connections |
 | `shinyproxy` robustness | 6 | property tests of the app request parser, the WebSocket sniffer, the expression engine and the configuration binder, plus nasty URLs and broken bodies against a running server |
 | `shinyproxy` chaos | 4 | an app killed during a WebSocket session, an app stopped while starting, a Redis that disappears, a shutdown with running apps |
 | `shinyproxy` proxy sharing (end to end) | 7 | containers pre-started before anybody logs in, users claiming seats instantly, several users on one container, containers that may not be re-used, waiting and failing without a seat, removal through the admin endpoint, the seat metrics and the startup validations |
@@ -90,7 +91,7 @@ Tracks the 13 Java integration test classes (see `src/test/java`) that must have
 
 | Tool | What it does |
 | --- | --- |
-| `cargo test -p shinyproxy --test parity` | Replays 42 recorded answers of the Java implementation (fixture in `crates/shinyproxy/tests/fixtures/parity/`) and fails on any difference that is not an accepted deviation. Needs no JVM. |
+| `cargo test -p shinyproxy --test parity` | Replays 71 recorded answers of the Java implementation (fixture in `crates/shinyproxy/tests/fixtures/parity/`) and fails on any difference that is not an accepted deviation. Needs no JVM. |
 | `cargo run -p shinyproxy --example record-parity` | Records that fixture from a running Java ShinyProxy. |
 | `scripts/cross-validate.sh` | Runs one scenario list (including a real app, its container labels and proxied traffic) against both implementations and diffs the answers → `docs/generated/cross-validation.md`. |
 | `scripts/benchmark.sh` | Measures startup, memory, app start/stop and the throughput and latency of three request paths against both implementations → `docs/generated/benchmark.md`. |

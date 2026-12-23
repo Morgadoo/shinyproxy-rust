@@ -1,0 +1,31 @@
+# realistic configuration: long descriptions, block scalars, expressions, anchors
+proxy:
+  title: "Data Science Apps of the Statistics Department"
+  hide-navbar: yes
+  landing-page: ~
+  template-path:
+  specs:
+    - &base
+      id: 01_hello
+      display-name: Hello Application
+      description: Application which demonstrates the basics of a Shiny app, with a description that is long enough to be folded by the YAML writer of the Java implementation
+      container-cmd: ["R", "-e", "shinyproxy::run_01_hello()"]
+      container-env:
+        GREETING: "#{groups.contains('SCIENTISTS') ? 'Welcome, scientist ' + proxy.userId : 'Welcome ' + proxy.userId + ', enjoy your day'}"
+        MODE: 0755
+        MASK: 0x1F
+        RATIO: .5
+        ZIP: 01234
+      container-memory-limit: 2.50
+    - <<: *base
+      id: 02_other
+      kubernetes-pod-patches: |
+        - op: add
+          path: /spec/volumes
+          value:
+            - name: data
+      notes: >
+        folded text that
+        continues on the next line
+
+        and has a second paragraph → ünïcode 😀 and enough words to get past column eighty here

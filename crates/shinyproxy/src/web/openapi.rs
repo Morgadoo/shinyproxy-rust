@@ -38,7 +38,7 @@ use super::state::AppState;
 /// `GET /v3/api-docs` — the OpenAPI document.
 pub async fn api_docs(State(state): State<Arc<AppState>>) -> Response {
     if !state.settings.springdoc.api_docs.enabled() {
-        return StatusCode::NOT_FOUND.into_response();
+        return super::router::error_answer(StatusCode::NOT_FOUND);
     }
     Json(document(&state)).into_response()
 }
@@ -46,7 +46,7 @@ pub async fn api_docs(State(state): State<Arc<AppState>>) -> Response {
 /// `GET /swagger-ui/index.html` — a readable overview of the API.
 pub async fn swagger_ui(State(state): State<Arc<AppState>>) -> Response {
     if !state.settings.springdoc.swagger_ui.enabled() {
-        return StatusCode::NOT_FOUND.into_response();
+        return super::router::error_answer(StatusCode::NOT_FOUND);
     }
 
     let document = document(&state);
@@ -125,6 +125,29 @@ pub fn document(state: &AppState) -> serde_json::Value {
                 "summary": "Get one app of the current user.",
                 "parameters": [path_parameter("proxyId")],
                 "responses": {"200": response("The app."), "403": response("No access.")}
+            }},
+            // springdoc lists the start under its own path variable name, as the Java controller has it
+            "/api/proxy/{proxySpecId}": {"post": {
+                "tags": ["ContainerProxy"],
+                "summary": "Start an app, and answer when it is up.",
+                "parameters": [path_parameter("proxySpecId")],
+                "requestBody": {
+                    "required": false,
+                    "content": {"application/json": {"schema": {
+                        "type": "object",
+                        "properties": {"parameters": {
+                            "type": "object",
+                            "description": "Map of parameters for the app.",
+                            "additionalProperties": {"type": "string"}
+                        }}
+                    }}}
+                },
+                "responses": {
+                    "201": response("The app has been started."),
+                    "400": response("Invalid parameters or too many instances, app not started."),
+                    "403": response("App definition not found or no permission to use it."),
+                    "500": response("Failed to start the app.")
+                }
             }},
             "/api/proxy/{proxyId}/status": {
                 "get": {

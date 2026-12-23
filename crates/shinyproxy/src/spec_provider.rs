@@ -105,6 +105,9 @@ pub struct RawSpec {
     pub container_cpu_request: SpelString,
     pub container_cpu_limit: SpelString,
     pub container_privileged: Option<FlexBool>,
+    /// `resource-name` in the Java notation (`ShinyProxySpecProvider.setResourceName`); the longer
+    /// spelling is kept for existing configurations of this implementation.
+    #[serde(alias = "resource-name", alias = "resourceName")]
     pub container_resource_name: SpelString,
     pub labels: SpelStringMap,
 
@@ -326,42 +329,18 @@ impl RawSpec {
 
 /// Deserializes an extension from the raw app definition, ignoring unknown fields.
 ///
-/// Map fields that templates treat as strings (`template-properties`) are normalised first so that
-/// numeric YAML values (for example `startup-time: 20`) do not fail the whole extension and wipe
-/// unrelated fields via [`Default`].
+/// A value of the wrong type makes the whole extension unusable. That must not go unnoticed: the app then runs
+/// without *any* of these settings.
 fn extension_value<T: serde::de::DeserializeOwned + Default + Serialize>(raw: &Value) -> Value {
-    let normalised = coerce_string_maps(raw, &["template-properties"]);
-    let extension: T = serde_json::from_value(normalised).unwrap_or_default();
+    let extension: T = serde_json::from_value(raw.clone()).unwrap_or_else(|error| {
+        let app = raw.get("id").and_then(Value::as_str).unwrap_or("unknown");
+        tracing::error!(
+            "Configuration error: a setting of app '{app}' has an invalid value, so it and the settings that \
+             belong to it are ignored: {error}"
+        );
+        T::default()
+    });
     serde_json::to_value(extension).unwrap_or(Value::Null)
-}
-
-/// Returns a copy of `raw` where the listed object fields have every value coerced to a string.
-fn coerce_string_maps(raw: &Value, fields: &[&str]) -> Value {
-    let Value::Object(map) = raw else {
-        return raw.clone();
-    };
-    let mut clone = map.clone();
-    for field in fields {
-        if let Some(Value::Object(properties)) = clone.get(*field).cloned() {
-            let coerced: serde_json::Map<String, Value> = properties
-                .into_iter()
-                .map(|(key, value)| (key, Value::String(json_value_as_string(value))))
-                .collect();
-            clone.insert((*field).to_string(), Value::Object(coerced));
-        }
-    }
-    Value::Object(clone)
-}
-
-/// Converts a JSON value to the string form used by template property maps.
-fn json_value_as_string(value: Value) -> String {
-    match value {
-        Value::Null => String::new(),
-        Value::Bool(value) => value.to_string(),
-        Value::Number(value) => value.to_string(),
-        Value::String(value) => value,
-        other => other.to_string(),
-    }
 }
 
 /// Collects the fields of the raw definition that start with the given prefix.
@@ -431,8 +410,7 @@ impl ShinyProxySpecProvider {
 
         let mut groups = Vec::with_capacity(template_groups.len());
         for (index, raw) in template_groups.iter().enumerate() {
-            let normalised = coerce_string_maps(raw, &["properties"]);
-            let group: TemplateGroup = serde_json::from_value(normalised)
+            let group: TemplateGroup = serde_json::from_value(raw.clone())
                 .map_err(|source| SpecError::InvalidTemplateGroup { index, source })?;
             groups.push(group);
         }
@@ -535,6 +513,21 @@ mod tests {
         // scalar access-groups notation is accepted as well
         let tabsets = provider.spec("06_tabsets").expect("06_tabsets");
         assert_eq!(tabsets.access_control.groups(), ["scientists"]);
+    }
+
+    #[test]
+    fn accepts_the_java_resource_name_key() {
+        let provider = provider(
+            "proxy:\n  specs:\n    - id: app\n      container-image: img\n      resource-name: 'sp-#{proxy.userId}'\n",
+        );
+        let spec = provider.spec("app").expect("app");
+        assert_eq!(
+            spec.container_specs[0]
+                .resource_name
+                .original()
+                .map(String::as_str),
+            Some("sp-#{proxy.userId}")
+        );
     }
 
     #[test]

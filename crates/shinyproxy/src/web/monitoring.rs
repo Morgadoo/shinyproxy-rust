@@ -31,7 +31,6 @@ use std::sync::Arc;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use containerproxy::dataplane::http::ForwardOptions;
 use containerproxy::dataplane::ws::{proxy_upgrade, TunnelObserver};
 
 use super::router::CurrentUser;
@@ -52,11 +51,12 @@ impl TunnelObserver for NoObserver {
 pub async fn grafana(
     State(state): State<Arc<AppState>>,
     axum::Extension(CurrentUser(user)): axum::Extension<CurrentUser>,
+    session: tower_sessions::Session,
     request: Request,
 ) -> Response {
     let Some(grafana_url) = state.grafana_url() else {
         // the Java implementation forwards to /error with status 403
-        return (StatusCode::FORBIDDEN, "Forbidden\n").into_response();
+        return super::router::error_answer(StatusCode::FORBIDDEN);
     };
 
     let context = state.context_path_with_slash();
@@ -71,7 +71,7 @@ pub async fn grafana(
         return containerproxy::web::security::found(&format!("{context}grafana/"));
     }
     let Some(rest) = path_within_application.strip_prefix("/grafana/") else {
-        return (StatusCode::FORBIDDEN, "Forbidden\n").into_response();
+        return super::router::error_answer(StatusCode::FORBIDDEN);
     };
 
     let mut target = format!("{grafana_url}/{rest}");
@@ -85,10 +85,7 @@ pub async fn grafana(
         extra_headers.insert("X-SP-UserId".to_string(), user.id.clone());
     }
 
-    let options = ForwardOptions {
-        extra_headers: std::sync::Arc::new(extra_headers),
-        force_identity_encoding: false,
-    };
+    let options = state.forward_options(std::sync::Arc::new(extra_headers), &session, &request);
     match proxy_upgrade(
         request,
         &target,

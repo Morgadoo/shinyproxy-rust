@@ -68,8 +68,11 @@ proxy:
 }
 
 /// Waits until the scaler created the seats of the app definition.
+///
+/// The budget is longer than one `container-wait-timeout` (20s here) plus one reconcile interval
+/// (10s), so a delegate proxy that failed to start can be replaced before the test gives up.
 async fn wait_for_seats(instance: &TestInstance, expected: i64) {
-    for _ in 0..200 {
+    for _ in 0..600 {
         let scaler = &instance.state.sharing_scalers[0];
         if scaler.seats().unclaimed_count() >= expected {
             return;
@@ -163,7 +166,7 @@ async fn users_share_pre_initialized_containers() {
         .value_string(&containerproxy::model::runtime_value::SEAT_ID)
         .is_some());
 
-    // the browser reaches the app through the public path of the delegate proxy (`/api/route/{id}/`),
+    // the browser reaches the app through the public path of the delegate proxy (`/app_proxy/{id}/`),
     // which is what the dispatcher copies into the proxy of the user
     let public_path = proxy
         .runtime_values
@@ -171,7 +174,7 @@ async fn users_share_pre_initialized_containers() {
         .expect("the public path");
     assert_eq!(
         public_path,
-        format!("/api/route/{}/", delegate.proxy.id),
+        format!("/app_proxy/{}/", delegate.proxy.id),
         "the app of the user is served under the path of the container"
     );
     let body = jack
@@ -183,6 +186,10 @@ async fn users_share_pre_initialized_containers() {
         .await
         .expect("body");
     assert!(body.contains("sp-testapp"), "{body}");
+    assert!(
+        body.contains("shiny.iframe.js"),
+        "the page gets the script of ShinyProxy, like the page of any other app: {body}"
+    );
 
     // a second user gets the other seat, pointing at the other container
     let jeff = instance.login("jeff", "password").await;
@@ -495,4 +502,40 @@ async fn recovery_and_pre_initialized_containers_are_incompatible() {
         error.contains("allow-container-re-use is disabled"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn stopping_an_app_that_waits_for_a_seat_does_not_lose_a_seat() {
+    let instance = TestInstance::start(&config(
+        "      minimum-seats-available: 1\n      seats-per-container: 1\n",
+    ))
+    .await;
+    wait_for_seats(&instance, 1).await;
+    let scaler = instance.state.sharing_scalers[0].clone();
+
+    // jack has the only seat, so jeff waits for the next container; he gives up, and then jack leaves
+    let jack = instance.login("jack", "password").await;
+    let jack_app = start_app(&instance, &jack).await;
+    let jeff = instance.login("jeff", "password").await;
+    let started: serde_json::Value = jeff
+        .post(instance.url("/app_i/01_hello/_"))
+        .send()
+        .await
+        .expect("start request")
+        .json()
+        .await
+        .expect("json");
+    let waiting = started["data"]["id"].as_str().expect("id").to_string();
+    for (client, proxy_id) in [(&jeff, &waiting), (&jack, &jack_app)] {
+        client
+            .put(instance.url(&format!("/api/proxy/{proxy_id}/status")))
+            .json(&serde_json::json!({"status": "Stopping"}))
+            .send()
+            .await
+            .expect("stop request");
+    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(scaler.seats().claimed_count(), 0, "nobody uses a seat");
+    assert!(scaler.seats().unclaimed_count() >= 1);
+    instance.stop();
 }

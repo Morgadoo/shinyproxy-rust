@@ -19,7 +19,7 @@ nested:
   "y": "value2"
 nulls:
   explicit: null
-  tilde: null
+  tilde: "~"
 numbers:
   big: 123456789012345
   exp: 1000.0

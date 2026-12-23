@@ -261,19 +261,21 @@ async fn a_redis_that_disappears_does_not_break_the_server() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.local_addr().expect("address").port()
     };
-    let mut redis = match std::process::Command::new("redis-server")
-        .args([
-            "--port",
-            &port.to_string(),
-            "--save",
-            "",
-            "--appendonly",
-            "no",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
+    let start_redis = || {
+        std::process::Command::new("redis-server")
+            .args([
+                "--port",
+                &port.to_string(),
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
+    let mut redis = match start_redis() {
         Ok(child) => child,
         Err(error) => {
             eprintln!("skipping: redis-server is not available ({error})");
@@ -368,7 +370,31 @@ spring:
         );
     }
 
+    // Redis comes back, empty: the connections that were kept are replaced, without failing a request
+    let mut redis = start_redis().expect("redis");
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let proxy_id = start_app(&instance, &jack).await;
+    let response = jack
+        .get(instance.url(&format!("/app_proxy/{proxy_id}/")))
+        .send()
+        .await
+        .expect("app request");
+    assert_eq!(response.status(), 200, "the server works again");
+    if let Some(election) = &instance.state.redis_leader {
+        election.elect();
+        assert!(containerproxy::service::LeaderService::is_leader(
+            election.as_ref()
+        ));
+    }
+
     instance.stop();
+    let _ = redis.kill();
+    let _ = redis.wait();
 }
 
 #[tokio::test]

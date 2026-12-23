@@ -1,6 +1,6 @@
 {
-  "implementation": "Java ShinyProxy 3.2.4",
-  "recorded_at": "2026-08-15T08:31:37.660232167Z",
+  "implementation": "Java ShinyProxy 3.2.6",
+  "recorded_at": "2026-12-23T11:31:16.409492588Z",
   "answers": {
     "about-page": {
       "status": 200,
@@ -13,6 +13,18 @@
         "x-xss-protection": "0"
       },
       "body": "<title>Parity</title>\nid=\"admin\"\nid=\"appDetails\"\nid=\"appDetailsModal\"\nid=\"appInstances\"\nid=\"instanceNameField\"\nid=\"maxInstances\"\nid=\"modal\"\nid=\"navbar\"\nid=\"navbar-collapse\"\nid=\"newInstanceForm\"\nid=\"reportIssueForm\"\nid=\"reportIssueMessage\"\nid=\"reportIssueModal\"\nid=\"switchInstancesModal\"\nid=\"usedInstances\"\nname=\"reportIssueMessage\"\nname=\"viewport\""
+    },
+    "about-page-slash": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "{\n  \"data\": \"not found\",\n  \"status\": \"error\"\n}"
     },
     "actuator-health": {
       "status": 404,
@@ -52,6 +64,18 @@
       },
       "body": "{\n  \"data\": [],\n  \"status\": \"success\"\n}"
     },
+    "admin-data-slash": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "{\n  \"data\": \"not found\",\n  \"status\": \"error\"\n}"
+    },
     "admin-data-user": {
       "status": 410,
       "headers": {
@@ -76,6 +100,18 @@
       },
       "body": "<title>Parity</title>\nid=\"admin\"\nid=\"adminStoppedApps\"\nid=\"adminStoppingApps\"\nid=\"allApps\"\nid=\"appDetails\"\nid=\"appDetailsModal\"\nid=\"appInstances\"\nid=\"instanceNameField\"\nid=\"maxInstances\"\nid=\"modal\"\nid=\"navbar\"\nid=\"navbar-collapse\"\nid=\"newInstanceForm\"\nid=\"reportIssueForm\"\nid=\"reportIssueMessage\"\nid=\"reportIssueModal\"\nid=\"switchInstancesModal\"\nid=\"usedInstances\"\nname=\"reportIssueMessage\"\nname=\"viewport\""
     },
+    "admin-page-slash": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "{\n  \"data\": \"not found\",\n  \"status\": \"error\"\n}"
+    },
     "admin-page-user": {
       "status": 403,
       "headers": {
@@ -87,6 +123,18 @@
         "x-xss-protection": "0"
       },
       "body": "{\n  \"data\": \"forbidden\",\n  \"status\": \"fail\"\n}"
+    },
+    "api-docs-disabled": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "{\n  \"data\": \"not found\",\n  \"status\": \"error\"\n}"
     },
     "api-proxies-anonymous": {
       "status": 410,
@@ -100,6 +148,18 @@
         "x-xss-protection": "0"
       },
       "body": "{\n  \"data\": \"shinyproxy_authentication_required\",\n  \"status\": \"fail\"\n}"
+    },
+    "api-proxies-slash": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "{\n  \"data\": \"not found\",\n  \"status\": \"error\"\n}"
     },
     "api-proxies-user": {
       "status": 200,
@@ -160,6 +220,19 @@
         "x-xss-protection": "0"
       },
       "body": "{\n  \"data\": \"forbidden\",\n  \"status\": \"fail\"\n}"
+    },
+    "api-root-anonymous": {
+      "status": 410,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json;charset=utf-8",
+        "expires": "0",
+        "pragma": "no-cache",
+        "set-cookie": "JSESSIONID=<id>; Path=/; HttpOnly; SameSite=Lax",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "{\n  \"data\": \"shinyproxy_authentication_required\",\n  \"status\": \"fail\"\n}"
     },
     "api-route-unknown": {
       "status": 403,
@@ -233,6 +306,18 @@
       },
       "body": "{\n  \"data\": \"shinyproxy_authentication_required\",\n  \"status\": \"fail\"\n}"
     },
+    "api-specs-slash": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "{\n  \"data\": \"not found\",\n  \"status\": \"error\"\n}"
+    },
     "api-specs-user": {
       "status": 200,
       "headers": {
@@ -305,7 +390,31 @@
       },
       "body": "{\n  \"data\": \"forbidden\",\n  \"status\": \"fail\"\n}"
     },
+    "app-access-denied-page": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "text/html;charset=utf-8",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "<title>Parity</title>\nname=\"viewport\""
+    },
     "app-page": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "text/html;charset=utf-8",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "<title>Hello Application</title>\nid=\"appCrashed\"\nid=\"appDetails\"\nid=\"appDetailsModal\"\nid=\"appInstances\"\nid=\"appPage\"\nid=\"appPaused\"\nid=\"appStopped\"\nid=\"appTransferred\"\nid=\"changeUserIdForm\"\nid=\"iframeinsert\"\nid=\"instanceNameField\"\nid=\"loading\"\nid=\"maxInstances\"\nid=\"modal\"\nid=\"navbar\"\nid=\"navbar-collapse\"\nid=\"newInstanceForm\"\nid=\"parameterForm\"\nid=\"pausingApp\"\nid=\"reconnecting\"\nid=\"reloadFailed\"\nid=\"reportIssueForm\"\nid=\"reportIssueMessage\"\nid=\"reportIssueModal\"\nid=\"resumingApp\"\nid=\"retryInXSeconds\"\nid=\"retryNow\"\nid=\"selectAllWarning\"\nid=\"startFailed\"\nid=\"startFailedMessage\"\nid=\"stoppingApp\"\nid=\"switchInstancesModal\"\nid=\"usedInstances\"\nid=\"userIdField\"\nid=\"userLoggedOut\"\nname=\"reportIssueMessage\"\nname=\"viewport\""
+    },
+    "app-page-instance-slash": {
       "status": 200,
       "headers": {
         "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
@@ -329,6 +438,42 @@
       },
       "body": "{\n  \"data\": \"forbidden\",\n  \"status\": \"fail\"\n}"
     },
+    "app-page-no-access-slash": {
+      "status": 403,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "{\n  \"data\": \"forbidden\",\n  \"status\": \"fail\"\n}"
+    },
+    "app-page-slash": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "text/html;charset=utf-8",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "<title>Hello Application</title>\nid=\"appCrashed\"\nid=\"appDetails\"\nid=\"appDetailsModal\"\nid=\"appInstances\"\nid=\"appPage\"\nid=\"appPaused\"\nid=\"appStopped\"\nid=\"appTransferred\"\nid=\"changeUserIdForm\"\nid=\"iframeinsert\"\nid=\"instanceNameField\"\nid=\"loading\"\nid=\"maxInstances\"\nid=\"modal\"\nid=\"navbar\"\nid=\"navbar-collapse\"\nid=\"newInstanceForm\"\nid=\"parameterForm\"\nid=\"pausingApp\"\nid=\"reconnecting\"\nid=\"reloadFailed\"\nid=\"reportIssueForm\"\nid=\"reportIssueMessage\"\nid=\"reportIssueModal\"\nid=\"resumingApp\"\nid=\"retryInXSeconds\"\nid=\"retryNow\"\nid=\"selectAllWarning\"\nid=\"startFailed\"\nid=\"startFailedMessage\"\nid=\"stoppingApp\"\nid=\"switchInstancesModal\"\nid=\"usedInstances\"\nid=\"userIdField\"\nid=\"userLoggedOut\"\nname=\"reportIssueMessage\"\nname=\"viewport\""
+    },
+    "app-page-sub-path": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "text/html;charset=utf-8",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "<title>Hello Application</title>\nid=\"appCrashed\"\nid=\"appDetails\"\nid=\"appDetailsModal\"\nid=\"appInstances\"\nid=\"appPage\"\nid=\"appPaused\"\nid=\"appStopped\"\nid=\"appTransferred\"\nid=\"changeUserIdForm\"\nid=\"iframeinsert\"\nid=\"instanceNameField\"\nid=\"loading\"\nid=\"maxInstances\"\nid=\"modal\"\nid=\"navbar\"\nid=\"navbar-collapse\"\nid=\"newInstanceForm\"\nid=\"parameterForm\"\nid=\"pausingApp\"\nid=\"reconnecting\"\nid=\"reloadFailed\"\nid=\"reportIssueForm\"\nid=\"reportIssueMessage\"\nid=\"reportIssueModal\"\nid=\"resumingApp\"\nid=\"retryInXSeconds\"\nid=\"retryNow\"\nid=\"selectAllWarning\"\nid=\"startFailed\"\nid=\"startFailedMessage\"\nid=\"stoppingApp\"\nid=\"switchInstancesModal\"\nid=\"usedInstances\"\nid=\"userIdField\"\nid=\"userLoggedOut\"\nname=\"reportIssueMessage\"\nname=\"viewport\""
+    },
     "app-page-unknown": {
       "status": 403,
       "headers": {
@@ -340,6 +485,19 @@
         "x-xss-protection": "0"
       },
       "body": "{\n  \"data\": \"forbidden\",\n  \"status\": \"fail\"\n}"
+    },
+    "app-proxy-root-anonymous": {
+      "status": 410,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json;charset=utf-8",
+        "expires": "0",
+        "pragma": "no-cache",
+        "set-cookie": "JSESSIONID=<id>; Path=/; HttpOnly; SameSite=Lax",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "{\n  \"data\": \"shinyproxy_authentication_required\",\n  \"status\": \"fail\"\n}"
     },
     "app-proxy-unknown": {
       "status": 410,
@@ -379,6 +537,87 @@
       },
       "body": "<title>Parity</title>\nname=\"viewport\""
     },
+    "browser-admin-page-user": {
+      "status": 403,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "text/html;charset=utf-8",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "<title>Parity</title>\nname=\"viewport\""
+    },
+    "browser-app-no-access": {
+      "status": 403,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "text/html;charset=utf-8",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "<title>Parity</title>\nname=\"viewport\""
+    },
+    "browser-index-anonymous": {
+      "status": 302,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "expires": "0",
+        "location": "/login",
+        "pragma": "no-cache",
+        "set-cookie": "JSESSIONID=<id>; Path=/; HttpOnly; SameSite=Lax",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": ""
+    },
+    "browser-rejected-path": {
+      "status": 400,
+      "headers": {
+        "content-type": "text/html;charset=utf-8"
+      },
+      "body": "<title>Parity</title>\nname=\"viewport\""
+    },
+    "browser-unknown-asset": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "text/html;charset=utf-8",
+        "expires": "0",
+        "pragma": "no-cache",
+        "set-cookie": "JSESSIONID=<id>; Path=/; HttpOnly; SameSite=Lax",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "<title>Parity</title>\nname=\"viewport\""
+    },
+    "browser-unknown-path": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "text/html;charset=utf-8",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "<title>Parity</title>\nname=\"viewport\""
+    },
+    "browser-wrong-method": {
+      "status": 405,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "text/html;charset=utf-8",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "<title>Parity</title>\nname=\"viewport\""
+    },
     "css": {
       "status": 200,
       "headers": {
@@ -392,7 +631,56 @@
       },
       "body": "<1 bytes of text/css>"
     },
+    "error-page": {
+      "status": 500,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "{\n  \"data\": \"unrecoverable error\",\n  \"status\": \"error\"\n}"
+    },
     "favicon-without-path": {
+      "status": 302,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "expires": "0",
+        "location": "/login",
+        "pragma": "no-cache",
+        "set-cookie": "JSESSIONID=<id>; Path=/; HttpOnly; SameSite=Lax",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": ""
+    },
+    "grafana-not-configured": {
+      "status": 403,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "{\n  \"data\": \"forbidden\",\n  \"status\": \"fail\"\n}"
+    },
+    "heartbeat-slash": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "{\n  \"data\": \"not found\",\n  \"status\": \"error\"\n}"
+    },
+    "heartbeat-slash-anonymous": {
       "status": 302,
       "headers": {
         "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
@@ -492,6 +780,19 @@
       },
       "body": "<title>Parity</title>\nid=\"password\"\nid=\"username\"\nname=\"_csrf\"\nname=\"password\"\nname=\"username\"\nname=\"viewport\""
     },
+    "login-page-slash": {
+      "status": 302,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "expires": "0",
+        "location": "/login",
+        "pragma": "no-cache",
+        "set-cookie": "JSESSIONID=<id>; Path=/; HttpOnly; SameSite=Lax",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": ""
+    },
     "logout-success-page": {
       "status": 200,
       "headers": {
@@ -505,6 +806,25 @@
       },
       "body": "<title>Parity</title>\nname=\"viewport\""
     },
+    "refresh-openid-without-openid": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "{\n  \"data\": \"not found\",\n  \"status\": \"error\"\n}"
+    },
+    "rejected-path": {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\n  \"data\": \"bad request\",\n  \"status\": \"fail\"\n}"
+    },
     "unknown-asset": {
       "status": 404,
       "headers": {
@@ -517,6 +837,30 @@
         "x-xss-protection": "0"
       },
       "body": "{\n  \"data\": \"not found\",\n  \"status\": \"error\"\n}"
+    },
+    "unknown-path": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "{\n  \"data\": \"not found\",\n  \"status\": \"error\"\n}"
+    },
+    "wrong-method": {
+      "status": 405,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "0"
+      },
+      "body": "{\n  \"data\": \"method not allowed\",\n  \"status\": \"fail\"\n}"
     }
   }
 }

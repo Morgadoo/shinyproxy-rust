@@ -134,7 +134,7 @@ async fn handler(State(state): State<ProxyState>, request: Request) -> Response 
             ("X-SP-UserId".to_string(), "jack".to_string()),
             ("X-SP-UserGroups".to_string(), "SCIENTISTS".to_string()),
         ])),
-        force_identity_encoding: false,
+        ..Default::default()
     };
     if state.inject_script {
         options.force_identity_encoding = true;
@@ -456,4 +456,57 @@ async fn returns_the_java_error_body_when_the_app_is_gone() {
     );
     let body = response.text().await.expect("body");
     assert_eq!(body, "{\"status\":\"fail\",\"data\":\"app_crashed\"}");
+}
+
+#[tokio::test]
+async fn a_get_with_a_body_is_not_sent_again_without_it() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // an app that drops every connection after the headers, so the proxy sees a failure
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let lying = Arc::new(AtomicBool::new(false));
+    {
+        let (connections, lying) = (connections.clone(), lying.clone());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let attempt = connections.fetch_add(1, Ordering::SeqCst);
+                let mut head = [0u8; 4096];
+                let read = socket.read(&mut head).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&head[..read]).to_lowercase();
+                // a repeated request that announces a body it does not have
+                if attempt > 0 && head.contains("content-length") && head.ends_with("\r\n\r\n") {
+                    lying.store(true, Ordering::SeqCst);
+                }
+                let _ = socket.shutdown().await;
+            }
+        });
+    }
+
+    let forward = |body: axum::body::Body, length: Option<&str>| {
+        let mut request = Request::builder().method("GET").uri("/");
+        if let Some(length) = length {
+            request = request.header("content-length", length);
+        }
+        let request = request.body(body).unwrap();
+        async move {
+            let options = containerproxy::dataplane::ForwardOptions::default();
+            containerproxy::dataplane::http::forward(
+                request,
+                &format!("http://{address}/"),
+                &options,
+            )
+            .await
+        }
+    };
+    let body = axum::body::Body::from("x".repeat(100));
+    assert!(forward(body, Some("100")).await.is_err());
+    assert_eq!(connections.load(Ordering::SeqCst), 1, "it is sent once");
+
+    // a request without a body can be repeated safely
+    assert!(forward(axum::body::Body::empty(), None).await.is_err());
+    assert_eq!(connections.load(Ordering::SeqCst), 4);
+    assert!(!lying.load(Ordering::SeqCst));
 }
