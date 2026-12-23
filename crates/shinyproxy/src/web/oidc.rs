@@ -296,6 +296,11 @@ pub async fn refresh_if_needed(
 
 /// `GET /refresh-openid` — the front-end calls this while an app is open, so that the session of a user
 /// who is watching an app does not expire (`refreshOpenidEnabled`).
-pub async fn refresh_openid() -> Response {
+///
+/// The path only exists with OpenID Connect.
+pub async fn refresh_openid(State(state): State<Arc<AppState>>) -> Response {
+    if state.openid.is_none() {
+        return super::router::error_answer(axum::http::StatusCode::NOT_FOUND);
+    }
     axum::Json(serde_json::json!({"status": "success"})).into_response()
 }

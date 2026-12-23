@@ -431,7 +431,7 @@ impl AppState {
                 &identifiers,
                 leader.clone(),
                 format!(
-                    "{}api/route/",
+                    "{}app_proxy/",
                     match settings.server.context_path() {
                         path if path.is_empty() => "/".to_string(),
                         path => format!("{path}/"),

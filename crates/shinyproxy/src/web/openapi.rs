@@ -38,7 +38,7 @@ use super::state::AppState;
 /// `GET /v3/api-docs` — the OpenAPI document.
 pub async fn api_docs(State(state): State<Arc<AppState>>) -> Response {
     if !state.settings.springdoc.api_docs.enabled() {
-        return StatusCode::NOT_FOUND.into_response();
+        return super::router::error_answer(StatusCode::NOT_FOUND);
     }
     Json(document(&state)).into_response()
 }
@@ -46,7 +46,7 @@ pub async fn api_docs(State(state): State<Arc<AppState>>) -> Response {
 /// `GET /swagger-ui/index.html` — a readable overview of the API.
 pub async fn swagger_ui(State(state): State<Arc<AppState>>) -> Response {
     if !state.settings.springdoc.swagger_ui.enabled() {
-        return StatusCode::NOT_FOUND.into_response();
+        return super::router::error_answer(StatusCode::NOT_FOUND);
     }
 
     let document = document(&state);

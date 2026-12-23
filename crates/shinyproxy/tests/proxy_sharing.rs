@@ -166,7 +166,7 @@ async fn users_share_pre_initialized_containers() {
         .value_string(&containerproxy::model::runtime_value::SEAT_ID)
         .is_some());
 
-    // the browser reaches the app through the public path of the delegate proxy (`/api/route/{id}/`),
+    // the browser reaches the app through the public path of the delegate proxy (`/app_proxy/{id}/`),
     // which is what the dispatcher copies into the proxy of the user
     let public_path = proxy
         .runtime_values
@@ -174,7 +174,7 @@ async fn users_share_pre_initialized_containers() {
         .expect("the public path");
     assert_eq!(
         public_path,
-        format!("/api/route/{}/", delegate.proxy.id),
+        format!("/app_proxy/{}/", delegate.proxy.id),
         "the app of the user is served under the path of the container"
     );
     let body = jack
@@ -186,6 +186,10 @@ async fn users_share_pre_initialized_containers() {
         .await
         .expect("body");
     assert!(body.contains("sp-testapp"), "{body}");
+    assert!(
+        body.contains("shiny.iframe.js"),
+        "the page gets the script of ShinyProxy, like the page of any other app: {body}"
+    );
 
     // a second user gets the other seat, pointing at the other container
     let jeff = instance.login("jeff", "password").await;

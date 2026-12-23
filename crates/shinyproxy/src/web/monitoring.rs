@@ -56,7 +56,7 @@ pub async fn grafana(
 ) -> Response {
     let Some(grafana_url) = state.grafana_url() else {
         // the Java implementation forwards to /error with status 403
-        return (StatusCode::FORBIDDEN, "Forbidden\n").into_response();
+        return super::router::error_answer(StatusCode::FORBIDDEN);
     };
 
     let context = state.context_path_with_slash();
@@ -71,7 +71,7 @@ pub async fn grafana(
         return containerproxy::web::security::found(&format!("{context}grafana/"));
     }
     let Some(rest) = path_within_application.strip_prefix("/grafana/") else {
-        return (StatusCode::FORBIDDEN, "Forbidden\n").into_response();
+        return super::router::error_answer(StatusCode::FORBIDDEN);
     };
 
     let mut target = format!("{grafana_url}/{rest}");

@@ -138,18 +138,16 @@ fn configuration(criterion: &mut Criterion) {
 
 fn instance_id(criterion: &mut Criterion) {
     let text = realistic_configuration();
-    let value: serde_json::Value = serde_yaml_ng::from_str(&text).expect("yaml");
-
     let mut group = criterion.benchmark_group("instance_id");
     group.bench_function("canonical_yaml", |bencher| {
         bencher.iter(|| {
-            let yaml = containerproxy::util::canonical_yaml::to_canonical_yaml(&value);
+            let yaml = containerproxy::util::canonical_yaml_of(&text).expect("yaml");
             criterion::black_box(yaml.len())
         });
     });
     group.bench_function("canonical_yaml_and_sha1", |bencher| {
         bencher.iter(|| {
-            let hash = containerproxy::service::identifier::instance_id_of(&value);
+            let hash = containerproxy::util::sha1_of_yaml(&text).expect("yaml");
             criterion::black_box(hash.len())
         });
     });

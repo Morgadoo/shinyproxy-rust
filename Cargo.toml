@@ -42,6 +42,8 @@ percent-encoding = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml_ng = "0.10"
+# the events of a YAML file, for the instance id (which depends on how a scalar is written)
+saphyr-parser = "0.4"
 
 # --- web / ui ---
 minijinja = { version = "2", features = ["loader", "json", "builtins"] }

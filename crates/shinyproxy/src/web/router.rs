@@ -54,8 +54,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(&path("/"), get(index))
         // --- apps ---
         .route(&path("/app/{app}"), get(super::apps::app_page))
+        .route(&path("/app/{app}/"), get(super::apps::app_page))
         .route(&path("/app/{app}/{*sub}"), get(super::apps::app_page))
         .route(&path("/app_i/{app}/{instance}"), get(super::apps::app_page))
+        .route(
+            &path("/app_i/{app}/{instance}/"),
+            get(super::apps::app_page),
+        )
         .route(
             &path("/app_i/{app}/{instance}/{*sub}"),
             get(super::apps::app_page),
@@ -168,6 +173,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             authorize,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            error_pages,
+        ))
         // runs before authorization, so that no request is served while apps are being recovered
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -217,34 +226,12 @@ async fn request_firewall(
         request.uri().path()
     );
 
-    let wants_html = request
-        .headers()
-        .get(header::ACCEPT)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|accept| accept.contains("text/html"));
-    if !wants_html {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({"status": "fail", "data": "bad request"})),
-        )
-            .into_response();
+    // this runs outside of the layer that turns the document into a page
+    if accepts_html(request.headers()) {
+        error_html(&state, StatusCode::BAD_REQUEST)
+    } else {
+        error_answer(StatusCode::BAD_REQUEST)
     }
-    let mut model = serde_json::Map::new();
-    model.insert("title".into(), serde_json::json!(state.resolve_title(None)));
-    model.insert("shortError".into(), serde_json::json!("Bad Request"));
-    model.insert(
-        "description".into(),
-        serde_json::json!("You are not allowed to send this request."),
-    );
-    model.insert(
-        "mainPage".into(),
-        serde_json::json!(state.context_path_with_slash()),
-    );
-    model.insert(
-        "contextPath".into(),
-        serde_json::json!(state.context_path_with_slash()),
-    );
-    (StatusCode::BAD_REQUEST, render(&state, "error.html", model)).into_response()
 }
 
 /// Paths `CustomHeaderAuthenticationFilter` does not authenticate (the logout page and the styles).
@@ -480,9 +467,9 @@ async fn authorize(
             return answer;
         }
         if is_admin_path(&path) && !state.is_admin(user.as_ref()) {
-            // Spring's access denied handler answers with the API document, whatever the request asked for —
-            // except on the paths of `AuthenticationRequiredFilter`, which turns *any* access denial into the
-            // document that makes the browser code log the user in again (`/admin/data` is such a path)
+            // Spring's access denied handler forwards to the `ErrorController`, except on the paths of
+            // `AuthenticationRequiredFilter`, which turns *any* access denial into the document that makes the
+            // browser code log the user in again (`/admin/data` is such a path)
             let mut answer = if needs_authentication_answer(&path) {
                 (
                     StatusCode::GONE,
@@ -493,11 +480,7 @@ async fn authorize(
                 )
                     .into_response()
             } else {
-                (
-                    StatusCode::FORBIDDEN,
-                    axum::Json(serde_json::json!({"status": "fail", "data": "forbidden"})),
-                )
-                    .into_response()
+                error_answer(StatusCode::FORBIDDEN)
             };
             add_headers(&state, &path, &mut answer);
             return answer;
@@ -554,9 +537,16 @@ async fn keep_session_alive(state: &AppState, session: &Session) {
 /// Whether an unauthenticated request to this path is answered with the API document instead of a redirect
 /// to the login page (`AuthenticationRequiredFilter.REQUEST_MATCHER`).
 fn needs_authentication_answer(path: &str) -> bool {
-    path.starts_with("/app_proxy/")
-        || path.starts_with("/heartbeat/")
-        || path.starts_with("/api/")
+    // `/x/**` also matches `/x`, `/x/*` is exactly one more segment
+    let below = |prefix: &str| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    below("/app_proxy")
+        || below("/api")
+        || path
+            .strip_prefix("/heartbeat/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
         || path == "/admin/data"
         || path == "/issue"
 }
@@ -598,14 +588,12 @@ fn is_saveable_request(request: &Request) -> bool {
         })
 }
 
-fn wants_json(headers: &HeaderMap) -> bool {
+/// Whether a client asks for a page: `*/*` alone does not count, as in Spring.
+fn accepts_html(headers: &HeaderMap) -> bool {
     headers
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|accept| accept.contains("application/json") && !accept.contains("text/html"))
-        || headers
-            .get("x-requested-with")
-            .is_some_and(|value| value == "XMLHttpRequest")
+        .is_some_and(|accept| accept.contains("text/html"))
 }
 
 fn strip_context_path(state: &AppState, path: &str) -> String {
@@ -906,58 +894,18 @@ async fn app_access_denied(State(state): State<Arc<AppState>>) -> Response {
             format_args!("/{}", state.identifiers.instance_id)
         )),
     );
-    (
-        StatusCode::FORBIDDEN,
-        render(&state, "app-access-denied.html", model),
-    )
-        .into_response()
+    // with status 200, as in Java: it is a page to redirect to, not the answer of a denied request
+    render(&state, "app-access-denied.html", model)
 }
 
-/// The error page (`ErrorController`), rendered as HTML or JSON depending on the request.
-async fn error_page(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    let status = query
-        .get("status")
-        .and_then(|value| value.parse::<u16>().ok())
-        .and_then(|value| StatusCode::from_u16(value).ok())
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-
-    if wants_json(&headers) {
-        return (
-            status,
-            axum::Json(serde_json::json!({"status": "fail", "data": status.canonical_reason()})),
-        )
-            .into_response();
+/// `GET /error`, opened directly: there is no error to show, so this is the generic document. Java answers a
+/// browser with status 200 here.
+async fn error_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let status = StatusCode::INTERNAL_SERVER_ERROR;
+    if accepts_html(&headers) {
+        return error_html(&state, status);
     }
-
-    let (short_error, description) = match status {
-        StatusCode::NOT_FOUND => ("Not found", "The requested page could not be found."),
-        StatusCode::FORBIDDEN => (
-            "Forbidden",
-            "You do not have access to this page or application.",
-        ),
-        _ => (
-            "An error occurred",
-            "Please try again or contact your administrator.",
-        ),
-    };
-
-    let mut model = serde_json::Map::new();
-    model.insert("title".into(), serde_json::json!(state.resolve_title(None)));
-    model.insert("shortError".into(), serde_json::json!(short_error));
-    model.insert("description".into(), serde_json::json!(description));
-    model.insert(
-        "mainPage".into(),
-        serde_json::json!(state.context_path_with_slash()),
-    );
-    model.insert(
-        "contextPath".into(),
-        serde_json::json!(state.context_path_with_slash()),
-    );
-    (status, render(&state, "error.html", model)).into_response()
+    error_answer(status)
 }
 
 /// `GET /favicon.ico` and `GET /{instanceId}/favicon` (`FaviconController`).
@@ -1047,26 +995,105 @@ async fn static_asset(
 }
 
 /// The answer for a path that does not exist.
-///
-/// The `ErrorController` of the Java implementation answers every unknown path with this document, whatever
-/// the request asked for (verified with the parity fixture).
 async fn not_found() -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        axum::Json(serde_json::json!({"status": "error", "data": "not found"})),
+    error_answer(StatusCode::NOT_FOUND)
+}
+
+/// Marks an answer of the `ErrorController`: a browser gets a page instead of this document.
+#[derive(Debug, Clone, Copy)]
+struct ErrorAnswer;
+
+/// The document of the `ErrorController` for a status; [`error_pages`] turns it into a page for a browser.
+pub(crate) fn error_answer(status: StatusCode) -> Response {
+    let (kind, data) = match status {
+        StatusCode::NOT_FOUND => ("error", "not found"),
+        StatusCode::FORBIDDEN => ("fail", "forbidden"),
+        StatusCode::BAD_REQUEST => ("fail", "bad request"),
+        StatusCode::METHOD_NOT_ALLOWED => ("fail", "method not allowed"),
+        _ => ("error", "unrecoverable error"),
+    };
+    let mut response = (
+        status,
+        axum::Json(serde_json::json!({"status": kind, "data": data})),
     )
-        .into_response()
+        .into_response();
+    response.extensions_mut().insert(ErrorAnswer);
+    response
+}
+
+/// The page of the `ErrorController` for a status.
+fn error_html(state: &AppState, status: StatusCode) -> Response {
+    let (short_error, description) = match status {
+        StatusCode::NOT_FOUND => ("Not found", "The requested page was not found"),
+        StatusCode::FORBIDDEN => ("Forbidden", "You do not have access to this page"),
+        StatusCode::BAD_REQUEST => ("Bad Request", "You are not allowed to send this request."),
+        StatusCode::METHOD_NOT_ALLOWED => ("Method not allowed", ""),
+        _ => ("ShinyProxy experienced an unrecoverable error.", ""),
+    };
+    let mut model = serde_json::Map::new();
+    for (key, value) in [
+        ("title", state.resolve_title(None).as_str()),
+        ("shortError", short_error),
+        ("description", description),
+        ("mainPage", state.context_path_with_slash()),
+        ("contextPath", state.context_path_with_slash()),
+    ] {
+        model.insert(key.into(), serde_json::json!(value));
+    }
+    (status, render_html(state, "error.html", model)).into_response()
+}
+
+/// Shows the errors of the server itself as a page to a browser (`ErrorController`, which has one handler that
+/// produces `text/html` and one that produces `application/json`; a client that accepts anything gets the
+/// document). The answers of the API and of the apps are never touched.
+async fn error_pages(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    let html = accepts_html(request.headers());
+    let response = next.run(request).await;
+
+    let extensions = response.extensions();
+    let marked = extensions.get::<ErrorAnswer>().is_some();
+    // the router answers a wrong method itself, without a body
+    let wrong_method = response.status() == StatusCode::METHOD_NOT_ALLOWED
+        && extensions
+            .get::<containerproxy::dataplane::AppAnswer>()
+            .is_none();
+    if !(marked && html || wrong_method) {
+        return response;
+    }
+
+    let status = response.status();
+    let mut answer = if html {
+        error_html(&state, status)
+    } else {
+        error_answer(status)
+    };
+    // the headers the other layers added (security headers, the session cookie, `Allow`)
+    for (name, value) in response.headers() {
+        if name != header::CONTENT_TYPE && name != header::CONTENT_LENGTH {
+            answer.headers_mut().insert(name.clone(), value.clone());
+        }
+    }
+    answer
+}
+
+/// Renders a template as an answer of the server itself, which is never cached.
+fn render(
+    state: &AppState,
+    template: &str,
+    model: serde_json::Map<String, serde_json::Value>,
+) -> Response {
+    (no_cache_headers(), render_html(state, template, model)).into_response()
 }
 
 /// Renders a template, turning failures into a plain error response (and a log line).
-fn render(
+fn render_html(
     state: &AppState,
     template: &str,
     model: serde_json::Map<String, serde_json::Value>,
 ) -> Response {
     let value = TemplateValue::from_serialize(serde_json::Value::Object(model));
     match state.templates.render(template, value) {
-        Ok(html) => (no_cache_headers(), Html(html)).into_response(),
+        Ok(html) => Html(html).into_response(),
         Err(error) => {
             tracing::error!("cannot render {template}: {error}");
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error\n").into_response()

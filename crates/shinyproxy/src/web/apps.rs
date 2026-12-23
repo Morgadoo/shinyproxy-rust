@@ -97,8 +97,7 @@ pub async fn app_page(
     let spec = state.specs.spec(&app_name).cloned();
     let proxy = find_user_proxy(&state, user.as_ref(), &app_name, &instance);
 
-    // no access (or no such app) and no running app: Spring's access denied handler answers with the API
-    // document, whatever the request asked for (verified against the Java implementation)
+    // no access (or no such app) and no running app
     let Some(spec) = spec.filter(|spec| state.can_access(user.as_ref(), spec)) else {
         if proxy.is_none() {
             return forbidden_document();
@@ -804,7 +803,7 @@ pub async fn app_direct(
     let path = request.uri().path().to_string();
 
     let Some(info) = AppRequestInfo::parse(&path, context) else {
-        return (StatusCode::FORBIDDEN, "Forbidden\n").into_response();
+        return forbidden_document();
     };
 
     // the URL must end with a slash, otherwise relative links of the app break
@@ -819,7 +818,7 @@ pub async fn app_direct(
     };
 
     let Some(user) = user else {
-        return (StatusCode::FORBIDDEN, "Forbidden\n").into_response();
+        return forbidden_document();
     };
 
     let mut proxy = find_user_proxy(&state, Some(&user), &info.app_name, &info.app_instance);
@@ -840,7 +839,7 @@ pub async fn app_direct(
             .cloned()
             .filter(|spec| state.can_access(Some(&user), spec))
         else {
-            return (StatusCode::FORBIDDEN, "Forbidden\n").into_response();
+            return forbidden_document();
         };
 
         // max-instances per user and app (checked and created in one step, see `lock_starts`)
@@ -1189,13 +1188,9 @@ fn app_stopped_api_response() -> Response {
         .into_response()
 }
 
-/// The document Spring's access denied handler produces (403 with the API envelope).
+/// The answer of Spring's access denied handler: the API document, or a page for a browser.
 pub fn forbidden_document() -> Response {
-    (
-        StatusCode::FORBIDDEN,
-        Json(json!({"status": "fail", "data": "forbidden"})),
-    )
-        .into_response()
+    super::router::error_answer(StatusCode::FORBIDDEN)
 }
 
 /// The same answer, for requests of the iframe.

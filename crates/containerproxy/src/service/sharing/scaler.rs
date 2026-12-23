@@ -77,7 +77,7 @@ pub struct ProxySharingScaler {
     identifiers: Identifiers,
     leader: Arc<dyn LeaderService>,
     settings: Arc<Settings>,
-    /// Where the seats of the app are published (`/api/route/`).
+    /// Where the seats of the app are published (`/app_proxy/`).
     public_path_prefix: String,
     /// How many users are waiting for a seat, reported by the dispatcher.
     pending_users: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -656,7 +656,7 @@ impl ProxySharingScaler {
         self.reconcile().await;
     }
 
-    /// The public path of a delegate proxy (`/api/route/{id}/`).
+    /// The public path of a delegate proxy (`/app_proxy/{id}/`).
     fn public_path(&self, delegate_proxy_id: &str) -> String {
         format!("{}{delegate_proxy_id}/", self.public_path_prefix)
     }

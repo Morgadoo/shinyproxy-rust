@@ -25,6 +25,6 @@ pub mod canonical_yaml;
 pub mod clean_html;
 pub mod sha1;
 
-pub use canonical_yaml::to_canonical_yaml;
+pub use canonical_yaml::{canonical_yaml_of, to_canonical_yaml};
 pub use clean_html::{clean_html, clean_html_opt};
-pub use sha1::{sha1_hex, sha1_of_value};
+pub use sha1::{sha1_hex, sha1_of_value, sha1_of_yaml};

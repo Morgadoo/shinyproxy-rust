@@ -24,7 +24,7 @@
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 
-use super::canonical_yaml::to_canonical_yaml;
+use super::canonical_yaml::{canonical_yaml_of, to_canonical_yaml};
 
 /// SHA-1 of the UTF-8 bytes of `value`, formatted as 40 lowercase hexadecimal characters.
 pub fn sha1_hex(value: &str) -> String {
@@ -36,6 +36,12 @@ pub fn sha1_hex(value: &str) -> String {
 /// SHA-1 of a value rendered as canonical YAML (`Sha1#hash(Object)`).
 pub fn sha1_of_value(value: &Value) -> String {
     sha1_hex(&to_canonical_yaml(value))
+}
+
+/// SHA-1 of a YAML document rendered as canonical YAML (`IdentifierService.calculateInstanceId`); `None` when
+/// the document cannot be read.
+pub fn sha1_of_yaml(text: &str) -> Option<String> {
+    canonical_yaml_of(text).map(|yaml| sha1_hex(&yaml))
 }
 
 #[cfg(test)]

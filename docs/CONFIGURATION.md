@@ -1,6 +1,6 @@
 # Configuration reference
 
-ShinyProxy (Rust) reads the same `application.yml` as the Java implementation (version 3.2.4). This page lists every property that is understood, its shape and whether the behaviour behind it is already implemented in this rewrite.
+ShinyProxy (Rust) reads the same `application.yml` as the Java implementation (version 3.2.6). This page lists every property that is understood, its shape and whether the behaviour behind it is already implemented in this rewrite.
 
 *This file is generated:* run
 
@@ -359,6 +359,8 @@ Property names are matched leniently: `port-range-start`, `portRangeStart` and `
 | `spring.mail.username` | value | supported |
 | `spring.profiles.active` | value | supported |
 | `spring.servlet.multipart.enabled` | value | unsupported: bodies are never buffered |
+| `spring.session.data.redis.flush-mode` | value | unsupported: Spring Session specific; sessions are written immediately |
+| `spring.session.data.redis.repository-type` | value | unsupported: Spring Session specific; there is one Redis session store |
 | `spring.session.redis.flush-mode` | value | unsupported: Spring Session specific; sessions are written immediately |
 | `spring.session.redis.repository-type` | value | unsupported: Spring Session specific; there is one Redis session store |
 | `spring.session.store-type` | value | supported |

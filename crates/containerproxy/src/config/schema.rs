@@ -145,6 +145,9 @@ static ENGINE_KEYS: &[KeyDef] = {
             Unsupported("bodies are never buffered"),
         ),
         scalar("spring.session.store-type", Supported),
+        // the names of Spring Boot 4 (ShinyProxy 3.2.5 and newer) and of Spring Boot 3
+        scalar("spring.session.data.redis.flush-mode", Unsupported("Spring Session specific; sessions are written immediately")),
+        scalar("spring.session.data.redis.repository-type", Unsupported("Spring Session specific; there is one Redis session store")),
         scalar("spring.session.redis.flush-mode", Unsupported("Spring Session specific; sessions are written immediately")),
         scalar("spring.session.redis.repository-type", Unsupported("Spring Session specific; there is one Redis session store")),
         scalar("spring.session.timeout", Supported),

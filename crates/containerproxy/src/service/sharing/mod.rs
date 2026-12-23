@@ -493,7 +493,7 @@ mod tests {
         delegate_proxy.add_runtime_value(
             crate::model::runtime_value::RuntimeValue::string(
                 &crate::model::runtime_value::PUBLIC_PATH,
-                "/api/route/delegate-1/",
+                "/app_proxy/delegate-1/",
             ),
             true,
         );
@@ -535,7 +535,7 @@ mod tests {
                 .runtime_values
                 .value_string(&crate::model::runtime_value::PUBLIC_PATH)
                 .as_deref(),
-            Some("/api/route/delegate-1/")
+            Some("/app_proxy/delegate-1/")
         );
         let seat_id = started
             .runtime_values
